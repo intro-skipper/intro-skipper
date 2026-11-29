@@ -18,6 +18,7 @@ permissions:
 jobs:
   build:
     runs-on: ubuntu-latest
+    environment: release
 
     steps:
       - uses: actions/checkout@v7
@@ -112,12 +113,14 @@ jobs:
 
       - name: Create new release with tag
         if: github.event_name != 'pull_request'
+        # Tag the commit that was built and signed, not whatever the branch head
+        # is by the time signing approval completes.
         run: |
           ASSETS=("intro-skipper-v${{ env.NEW_FILE_VERSION }}.zip")
           if [ -f "intro-skipper-v${{ env.NEW_FILE_VERSION }}.spdx.json" ]; then
             ASSETS+=("intro-skipper-v${{ env.NEW_FILE_VERSION }}.spdx.json")
           fi
-          gh release create "${{ env.MAIN_VERSION }}/v${{ env.NEW_FILE_VERSION }}" "${ASSETS[@]}" --title "v${{ env.NEW_FILE_VERSION }}" --latest --generate-notes --target ${{ env.MAIN_VERSION }}
+          gh release create "${{ env.MAIN_VERSION }}/v${{ env.NEW_FILE_VERSION }}" "${ASSETS[@]}" --title "v${{ env.NEW_FILE_VERSION }}" --latest --generate-notes --target ${{ github.sha }}
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
