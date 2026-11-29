@@ -111,23 +111,23 @@ jobs:
         with:
           subject-path: IntroSkipper/bin/Release/${{ env.DOTNET_TFM }}/IntroSkipper.dll
 
-      - name: Remove old release if exits
-        if: ${{ github.repository == 'intro-skipper/intro-skipper-test' }}
-        run: gh release delete "${{ env.MAIN_VERSION }}/v${{ env.NEW_FILE_VERSION }}" --cleanup-tag --yes || true
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-
       - name: Check the branch has not moved
         # The version bump is pushed onto the built commit at the end. If the
         # branch advanced during the run (signing or approval waits), that push
         # would be rejected after the release is public, and a queued run would
-        # reuse this version. Stop before publishing instead; dispatch again.
+        # reuse this version. Stop before touching any release instead; dispatch again.
         run: |
           REMOTE_HEAD=$(git ls-remote origin "refs/heads/${GITHUB_REF_NAME}" | cut -f1)
           if [ "$REMOTE_HEAD" != "$GITHUB_SHA" ]; then
             echo "::error::${GITHUB_REF_NAME} moved from ${GITHUB_SHA} to ${REMOTE_HEAD} during the run. Dispatch the release again."
             exit 1
           fi
+
+      - name: Remove old release if exits
+        if: ${{ github.repository == 'intro-skipper/intro-skipper-test' }}
+        run: gh release delete "${{ env.MAIN_VERSION }}/v${{ env.NEW_FILE_VERSION }}" --cleanup-tag --yes || true
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Create new release with tag
         if: github.event_name != 'pull_request'
