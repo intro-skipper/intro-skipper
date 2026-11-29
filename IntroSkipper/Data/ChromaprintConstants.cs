@@ -19,5 +19,5 @@ internal static class ChromaprintConstants
     /// Duration in seconds of one fingerprint point (hop duration).
     /// Computed as <c>4096 / (11025 * 3)</c> ≈ 0.12383 seconds.
     /// </summary>
-    public const double SampleDuration = 4096.0 / 11025.0 / 3.0;
+    public const double SampleDuration = 1365.0 / 11025.0;
 }
