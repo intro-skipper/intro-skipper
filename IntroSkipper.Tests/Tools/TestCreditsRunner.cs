@@ -407,7 +407,7 @@ public class TestCreditsRunner
 
         Assert.All(results.Episodes, episode => Assert.Null(episode.Failure));
         Assert.Equal(
-            new[] { ("intro", "Chromaprint", 0.0), ("clip", "Chromaprint", 5.077) },
+            new[] { ("intro", "Chromaprint", 0.0), ("clip", "Chromaprint", 5.076) },
             results.Episodes.Select(episode =>
             {
                 var intro = Assert.Single(episode.Combined);
