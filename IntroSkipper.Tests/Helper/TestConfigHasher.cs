@@ -28,6 +28,7 @@ public sealed class TestConfigHasher
     private static readonly HashSet<string> NotDetection =
     [
         nameof(PluginConfiguration.AutoDetectIntros),
+        nameof(PluginConfiguration.KeepExistingAnalysis),
         nameof(PluginConfiguration.SettledSeasonDelayHours),
         nameof(PluginConfiguration.AnalyzeSeasonZero),
         nameof(PluginConfiguration.CacheCompressionLevel),
@@ -179,10 +180,13 @@ public sealed class TestConfigHasher
         Case("Credits analysis changes with the preview chapter pattern", Analysis(defaults, AnalysisMode.Credits), Analysis(new PluginConfiguration { ChapterAnalyzerPreviewPattern = "Next" }, AnalysisMode.Credits), false);
         Case("Credits analysis changes with the preview minimum", Analysis(defaults, AnalysisMode.Credits), Analysis(new PluginConfiguration { MinimumPreviewDuration = 30 }, AnalysisMode.Credits), false);
         Case("Credits analysis changes with the preview maximum", Analysis(defaults, AnalysisMode.Credits), Analysis(new PluginConfiguration { MaximumPreviewDuration = 60 }, AnalysisMode.Credits), false);
-        Case("Credits analysis ignores the preview minimum under chapter enhancement", Analysis(new PluginConfiguration { EnhanceChapterCredits = true }, AnalysisMode.Credits), Analysis(new PluginConfiguration { EnhanceChapterCredits = true, MinimumPreviewDuration = 30 }, AnalysisMode.Credits), true);
+        // A season that derives previews hashes the effective tail and voting limits so a changed
+        // preview boundary cannot leave its settled Credits result stale.
+        Case("Credits analysis tracks vote limits while previews derive", Analysis(new PluginConfiguration { AnimePreviewFromCreditsEnd = true }, AnalysisMode.Credits), Analysis(new PluginConfiguration { AnimePreviewFromCreditsEnd = true, MaximumPreviewDuration = 60 }, AnalysisMode.Credits), false);
+        Case("Credits analysis tracks the preview minimum under chapter enhancement", Analysis(new PluginConfiguration { AnimePreviewFromCreditsEnd = true, EnhanceChapterCredits = true }, AnalysisMode.Credits), Analysis(new PluginConfiguration { AnimePreviewFromCreditsEnd = true, EnhanceChapterCredits = true, MinimumPreviewDuration = 30 }, AnalysisMode.Credits), false);
         Case("Credits analysis ignores the preview chapter pattern under a BlackFrame action", ConfigHasher.Analysis(defaults, AnalysisMode.Credits, AnalyzerAction.BlackFrame, ffmpegValid: true), ConfigHasher.Analysis(new PluginConfiguration { ChapterAnalyzerPreviewPattern = "Next" }, AnalysisMode.Credits, AnalyzerAction.BlackFrame, ffmpegValid: true), true);
-        // Full-length chapters replace the preview duration limits; the pattern still applies.
-        Case("Credits analysis ignores the preview duration limits under full-length chapters", Analysis(new PluginConfiguration { FullLengthChapters = true }, AnalysisMode.Credits), Analysis(new PluginConfiguration { FullLengthChapters = true, MinimumPreviewDuration = 30, MaximumPreviewDuration = 60 }, AnalysisMode.Credits), true);
+        // Full-length chapters replace chapter duration limits, but preview voting still uses them.
+        Case("Credits analysis tracks vote limits under full-length chapters", Analysis(new PluginConfiguration { AnimePreviewFromCreditsEnd = true, FullLengthChapters = true }, AnalysisMode.Credits), Analysis(new PluginConfiguration { AnimePreviewFromCreditsEnd = true, FullLengthChapters = true, MinimumPreviewDuration = 30, MaximumPreviewDuration = 60 }, AnalysisMode.Credits), false);
         Case("Credits analysis changes with the preview chapter pattern under full-length chapters", Analysis(new PluginConfiguration { FullLengthChapters = true }, AnalysisMode.Credits), Analysis(new PluginConfiguration { FullLengthChapters = true, ChapterAnalyzerPreviewPattern = "Next" }, AnalysisMode.Credits), false);
         // Installs from before 10.11.22 still carry that release's default preview pattern.
         Case("Credits analysis keeps the pinned hash under the pre-10.11.22 default preview pattern", Analysis(new PluginConfiguration { ChapterAnalyzerPreviewPattern = @"(^|\s)(Preview|PV|Sneak\s?Peek|Coming\s?(Up|Soon)|Next\s+(time|on|episode)|Extra|Teaser|Trailer)(?!\sEnd)(\s|:|$)" }, AnalysisMode.Credits), "7EF68040EE4E4EC7", true);
@@ -192,11 +196,11 @@ public sealed class TestConfigHasher
         Case("Commercial analysis ignores chromaprint availability", Analysis(defaults, AnalysisMode.Commercial), Analysis(defaults, AnalysisMode.Commercial, ffmpegValid: false), true);
 
         // Frozen to what 12.0.5 wrote for seasons that do not derive previews, so with subtitle
-        // detection off they do not re-analyze Preview on upgrade. Seasons that derive previews
-        // carry the anchor token and re-derive once (12.0.5 wrote 2735F6E29B514900 for them).
+        // detection off they do not re-analyze Preview on upgrade. Deriving seasons carry an
+        // anchor token and a capped-minimum token so stale NoSegments results reopen once.
         // Enabling subtitle detection adds its own hash.
         Case("Preview analysis hash is pinned while subtitle detection is off", Analysis(defaults, AnalysisMode.Preview), "19C776EE18C06441", true);
-        Case("Preview analysis re-derives under the last-credits anchor", Analysis(new PluginConfiguration { AnimePreviewFromCreditsEnd = true }, AnalysisMode.Preview), "EEAC9F1E9F57CD47", true);
+        Case("Preview analysis re-derives under the last-credits anchor and capped minimum", Analysis(new PluginConfiguration { AnimePreviewFromCreditsEnd = true }, AnalysisMode.Preview), "299B40632EF94A9C", true);
 
         // 12.0.5 wrote 9F39FAF9AB4D7445 here, when a Chromaprint recap ended at the latest black
         // frame. The sting end token reruns Recap once in every season. 12.0.6 wrote
@@ -221,6 +225,8 @@ public sealed class TestConfigHasher
         Case("Recap analysis changes with the subtitle languages while detection is on", Analysis(recapSubtitles, AnalysisMode.Recap), Analysis(recapSubtitlesGermanEnglish, AnalysisMode.Recap), false);
         Case("Recap analysis normalizes the subtitle languages", Analysis(recapSubtitlesGermanEnglish, AnalysisMode.Recap), Analysis(new PluginConfiguration { EnableSubtitleRecapDetection = true, SubtitleLanguages = "en,DEU" }, AnalysisMode.Recap), true);
         Case("Preview analysis ignores the subtitle languages while its detection is off", Analysis(recapSubtitles, AnalysisMode.Preview), Analysis(recapSubtitlesGermanEnglish, AnalysisMode.Preview), true);
+
+        Case("Keep hash format is pinned: a change re-checks every kept result once", ConfigHasher.Keep(AnalysisMode.Introduction, AnalyzerAction.Default, true, new SeasonHashInputs(string.Empty)), "C161A6AB74AB7C3E", true);
 
         return data;
     }
@@ -292,6 +298,51 @@ public sealed class TestConfigHasher
         var conventional = ConfigHasher.Analysis(Config(!embeddedBefore), mode, AnalyzerAction.Default, true, includeSubtitleSettings: false);
 
         Assert.False(ConfigHasher.IsSubtitleOnlyHashChange(stored, conventional));
+    }
+
+    [Fact]
+    public void Keep_ChangesWithEachSeasonInputAndTheRequest()
+    {
+        static string Keep(
+            AnalyzerAction action = AnalyzerAction.Default,
+            int? percent = null,
+            int? limit = null,
+            bool? derive = null,
+            bool? subtitleRecap = null,
+            bool? subtitlePreview = null,
+            string request = "")
+            => ConfigHasher.Keep(AnalysisMode.Recap, action, true, new SeasonHashInputs(request, percent, limit, derive, subtitleRecap, subtitlePreview));
+
+        string[] hashes =
+        [
+            Keep(),
+            Keep(action: AnalyzerAction.Chapter),
+            Keep(percent: 30),
+            Keep(limit: 12),
+            Keep(derive: true),
+            Keep(subtitleRecap: true),
+            Keep(subtitlePreview: false),
+            Keep(request: "r1"),
+        ];
+
+        Assert.Equal(hashes.Length, hashes.Distinct(StringComparer.Ordinal).Count());
+    }
+
+    [Theory]
+    [InlineData(AnalysisMode.Introduction)]
+    [InlineData(AnalysisMode.Credits)]
+    [InlineData(AnalysisMode.Recap)]
+    [InlineData(AnalysisMode.Preview)]
+    [InlineData(AnalysisMode.Commercial)]
+    public void Keep_CarriesAvailabilityExactlyWhereAnalysisDoes(AnalysisMode mode)
+    {
+        var config = new PluginConfiguration();
+        static string Keep(AnalysisMode mode, bool available)
+            => ConfigHasher.Keep(mode, AnalyzerAction.Default, available, new SeasonHashInputs(string.Empty));
+
+        Assert.Equal(
+            ConfigHasher.Analysis(config, mode, AnalyzerAction.Default, true) != ConfigHasher.Analysis(config, mode, AnalyzerAction.Default, false),
+            Keep(mode, true) != Keep(mode, false));
     }
 
     [Fact]

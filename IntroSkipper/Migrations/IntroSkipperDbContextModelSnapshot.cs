@@ -32,6 +32,9 @@ namespace IntroSkipper.Migrations
                     b.Property<long?>("FileVersion")
                         .HasColumnType("INTEGER");
 
+                    b.Property<string>("KeepHash")
+                        .HasColumnType("TEXT");
+
                     b.HasKey("ItemId", "Type");
 
                     b.ToTable("AnalyzedItems", (string)null);
@@ -75,6 +78,20 @@ namespace IntroSkipper.Migrations
                     b.HasKey("Id");
 
                     b.ToTable("ImportHistory", (string)null);
+                });
+
+            modelBuilder.Entity("IntroSkipper.Db.DbPluginMetadata", b =>
+                {
+                    b.Property<string>("Key")
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("Value")
+                        .IsRequired()
+                        .HasColumnType("TEXT");
+
+                    b.HasKey("Key");
+
+                    b.ToTable("PluginMetadata", (string)null);
                 });
 
             modelBuilder.Entity("IntroSkipper.Db.DbProjectionExternalOperation", b =>
@@ -141,6 +158,9 @@ namespace IntroSkipper.Migrations
                         .HasColumnType("INTEGER");
 
                     b.Property<bool?>("PreviewFromCreditsEnd")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<bool>("PreviewFromCreditsEndRecommended")
                         .HasColumnType("INTEGER");
 
                     b.Property<bool?>("SubtitlePreviewDetection")

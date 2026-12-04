@@ -132,6 +132,12 @@ public class PluginConfiguration : BasePluginConfiguration
     public bool AutoDetectIntros { get; set; } = true;
 
     /// <summary>
+    /// Gets or sets a value indicating whether existing analysis is kept when the plugin or its
+    /// plugin-wide settings change.
+    /// </summary>
+    public bool KeepExistingAnalysis { get; set; }
+
+    /// <summary>
     /// Gets or sets a value indicating whether a whole season should be re-analyzed once it stops
     /// receiving new episodes. Audio fingerprint detection compares episodes against each other, so
     /// segments first derived from a partial season improve once the rest of the season is present.
@@ -327,9 +333,8 @@ public class PluginConfiguration : BasePluginConfiguration
     public bool SkipFirstEpisodeAnime { get; set; } = false;
 
     /// <summary>
-    /// Gets or sets a value indicating whether content after credits should be set as a preview for anime episodes.
-    /// When enabled, a Preview segment is created for anime from the end of the last credits block through
-    /// the end of the episode. Individual seasons can override this setting.
+    /// Gets or sets a value indicating whether the legacy global preview choice is enabled. It is
+    /// retained for upgrade migration and legacy hash recognition.
     /// </summary>
     public bool AnimePreviewFromCreditsEnd { get; set; } = false;
 
@@ -750,6 +755,16 @@ public class PluginConfiguration : BasePluginConfiguration
         };
         return enabled && !string.IsNullOrWhiteSpace(pattern) ? pattern : null;
     }
+
+    /// <summary>
+    /// Gets the post-credits preview choice the removed plugin-wide switch gave a season.
+    /// It is on when <see cref="AnimePreviewFromCreditsEnd"/> is on and the season has an
+    /// anime episode.
+    /// </summary>
+    /// <param name="episodes">The season's episodes.</param>
+    /// <returns>The legacy choice for the season.</returns>
+    public bool LegacyPreviewFromCreditsEnd(IEnumerable<QueuedEpisode> episodes)
+        => AnimePreviewFromCreditsEnd && episodes.Any(episode => episode.Category == QueuedMediaCategory.AnimeEpisode);
 
     /// <summary>
     /// Gets the subtitle pattern that detects <paramref name="mode"/> for

@@ -16,6 +16,12 @@ export const configSchema = {
         description:
             'If enabled, new media will be automatically analyzed for skippable segments when added to the library<br/><br/>Note: To configure the scheduled task, see <a href="#/dashboard/tasks">scheduled tasks</a>.',
     },
+    KeepExistingAnalysis: {
+        kind: "checkbox",
+        label: "Keep existing analysis when settings change",
+        description:
+            "Plugin updates and setting changes no longer reanalyze media that is already analyzed. New or replaced media, subtitle file changes and season edits are still analyzed.",
+    },
     ReanalyzeSettledSeasons: {
         kind: "checkbox",
         label: "Re-analyze settled seasons",
@@ -312,12 +318,6 @@ export const configSchema = {
         ],
         description:
             "For each season, choose whether the first episode intro is analyzed, ignored, or ignored only when the show is anime.",
-    },
-    AnimePreviewFromCreditsEnd: {
-        kind: "checkbox",
-        label: "Set post-credits scene as preview for anime",
-        description:
-            "When enabled and no preview was detected, create a segment from the end of the last credits block to the end of the episode. This can also be toggled for any season or show in Timestamps > Manage.",
     },
     IntroStartOffset: {
         kind: "number",
