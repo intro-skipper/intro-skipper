@@ -67,13 +67,15 @@ public partial class BaseItemAnalyzerTask(
     /// <param name="cancellationToken">Cancellation token.</param>
     /// <param name="itemIds">Ids of the seasons, movies or episodes to analyze, or <see langword="null"/> for the whole library.</param>
     /// <param name="manualScan">Whether a manual scan requested the pass, which analyzes Season 0 even while <see cref="PluginConfiguration.AnalyzeSeasonZero"/> is off.</param>
+    /// <param name="precheckedFfmpegCheck">The capability result already checked by the manual-scan queue before it erased existing analysis.</param>
     /// <returns>A task representing the asynchronous operation.</returns>
     /// <exception cref="AggregateException">A scoped pass could not analyze a season or resolve a series.</exception>
     public async Task AnalyzeItemsAsync(
         IProgress<double> progress,
         CancellationToken cancellationToken,
         IReadOnlyCollection<Guid>? itemIds = null,
-        bool manualScan = false)
+        bool manualScan = false,
+        (bool Valid, FFmpegCheckResult Result)? precheckedFfmpegCheck = null)
     {
         if (itemIds?.Count == 0)
         {
@@ -81,7 +83,13 @@ public partial class BaseItemAnalyzerTask(
             return;
         }
 
-        var (modes, ffmpegValid) = await StartRunAsync(cancellationToken).ConfigureAwait(false);
+        var (modes, ffmpegCheck) = await StartRunAsync(precheckedFfmpegCheck, cancellationToken).ConfigureAwait(false);
+
+        if (!ffmpegCheck.Valid && ffmpegCheck.Result.IsInconclusive)
+        {
+            LogFFmpegCheckInconclusive(_logger, ffmpegCheck.Result.Status);
+            throw new FFmpegCapabilityCheckInconclusiveException(ffmpegCheck.Result.Status);
+        }
 
         // A scoped run resolves only the series and movies owning the requested items. A
         // full run resolves every series and movie.
@@ -114,7 +122,7 @@ public partial class BaseItemAnalyzerTask(
         await Parallel.ForEachAsync(
             SeasonsInScope(owners, scope, failures, progress),
             options,
-            (season, ct) => new ValueTask(TryAnalyzeSeasonAsync(season, modes, ffmpegValid, manualScan, failures, ct))).ConfigureAwait(false);
+            (season, ct) => new ValueTask(TryAnalyzeSeasonAsync(season, modes, ffmpegCheck.Valid, manualScan, failures, ct))).ConfigureAwait(false);
         progress.Report(100);
         if (failures is { IsEmpty: false })
         {
@@ -176,9 +184,19 @@ public partial class BaseItemAnalyzerTask(
         }
     }
 
+    /// <summary>
+    /// Checks FFmpeg once so a manual scan can reject an inconclusive result before it erases existing analysis.
+    /// </summary>
+    /// <param name="cancellationToken">Cancels the caller's wait for the shared capability check.</param>
+    /// <returns>The capability verdict and the result details from that same check.</returns>
+    internal Task<(bool Valid, FFmpegCheckResult Result)> CheckFFmpegCapabilityAsync(CancellationToken cancellationToken)
+        => _ffmpegService.CheckFFmpegVersionWithResultAsync(cancellationToken);
+
     // The modes the configuration enables and whether ffmpeg supports chromaprint,
-    // probed once per run.
-    private async Task<(IReadOnlyList<AnalysisMode> Modes, bool FfmpegValid)> StartRunAsync(CancellationToken cancellationToken)
+    // probed once per run unless the manual-scan queue already checked it.
+    private async Task<(IReadOnlyList<AnalysisMode> Modes, (bool Valid, FFmpegCheckResult Result) FfmpegCheck)> StartRunAsync(
+        (bool Valid, FFmpegCheckResult Result)? precheckedFfmpegCheck,
+        CancellationToken cancellationToken)
     {
         List<AnalysisMode> modes = [
             .. Config.ScanIntroduction ? [AnalysisMode.Introduction] : Array.Empty<AnalysisMode>(),
@@ -188,14 +206,17 @@ public partial class BaseItemAnalyzerTask(
             .. Config.ScanCommercial ? [AnalysisMode.Commercial] : Array.Empty<AnalysisMode>()
         ];
 
-        var ffmpegValid = await _ffmpegService.CheckFFmpegVersionAsync(cancellationToken).ConfigureAwait(false);
-        if (!ffmpegValid)
+        var ffmpegCheck = precheckedFfmpegCheck ?? (await _ffmpegService.CheckFFmpegVersionWithResultAsync(cancellationToken).ConfigureAwait(false));
+        if (!ffmpegCheck.Valid)
         {
             LogSkippingChromaprint(_logger);
         }
 
-        return (modes, ffmpegValid);
+        return (modes, ffmpegCheck);
     }
+
+    [LoggerMessage(Level = LogLevel.Warning, Message = "Skipping analysis because the FFmpeg capability check was inconclusive ({Status}); run the scan again to retry")]
+    private static partial void LogFFmpegCheckInconclusive(ILogger logger, string status);
 
     /// <summary>
     /// Verifies one season against the stored analysis state, reopens what a replaced file

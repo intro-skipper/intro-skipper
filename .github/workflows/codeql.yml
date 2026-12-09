@@ -44,8 +44,8 @@ jobs:
           languages: ${{ matrix.language }}
           queries: +security-extended
 
-      - name: Autobuild
-        uses: github/codeql-action/autobuild@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+      - name: Build for CodeQL
+        run: dotnet build --no-restore
 
       - name: Perform CodeQL Analysis
         uses: github/codeql-action/analyze@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
