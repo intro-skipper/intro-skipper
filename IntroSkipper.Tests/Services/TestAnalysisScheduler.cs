@@ -27,8 +27,8 @@ using Xunit;
 /// The analysis queue over the real analyzer, a fake library holding one season with one
 /// episode on disk, and a fake clock. Every pass that analyzes something goes through the
 /// ffmpeg stub's version check, which the harness can park on a gate to hold a pass in
-/// flight; a completed pass leaves an analysis record for the episode. A manual scan's
-/// erase goes through a stub over the real eraser, so a test can fail or park it.
+/// flight; a completed pass leaves an analysis record for the episode. A manual scan checks
+/// FFmpeg before its erase, which goes through a stub over the real eraser so a test can fail or park it.
 /// </summary>
 public sealed class TestAnalysisScheduler
 {
@@ -93,7 +93,7 @@ public sealed class TestAnalysisScheduler
     }
 
     [Fact]
-    public async Task ManualScan_RunsAsItsOwnPassAheadOfALibraryPass_ErasingFirst()
+    public async Task ManualScan_RunsAsItsOwnPassAheadOfALibraryPass_CheckingBeforeErasing()
     {
         await using var h = await QueueHarness.StartAsync(gated: true);
         var changed = h.Queue.ItemChangedAsync(h.EpisodeId);
@@ -107,7 +107,7 @@ public sealed class TestAnalysisScheduler
         h.Ffmpeg.Gate.SetResult();
 
         await Task.WhenAll(changed, scan, library).WaitAsync(Timeout);
-        Assert.Equal(["analyze", "erase", "analyze", "analyze"], h.Events);
+        Assert.Equal(["analyze", "analyze", "erase", "analyze"], h.Events);
     }
 
     [Fact]
@@ -127,7 +127,7 @@ public sealed class TestAnalysisScheduler
         h.Ffmpeg.Gate.SetResult();
 
         await Task.WhenAll(first, repeat, third).WaitAsync(Timeout);
-        Assert.Equal(["erase", "analyze", "erase", "analyze"], h.Events);
+        Assert.Equal(["analyze", "erase", "analyze", "erase"], h.Events);
         Assert.Equal(new ManualScanStatus(Queued: false, Failed: false), h.Queue.ScanStatus(h.SeasonId));
     }
 
@@ -203,9 +203,9 @@ public sealed class TestAnalysisScheduler
         var exception = await Assert.ThrowsAsync<InvalidOperationException>(() => failed.WaitAsync(Timeout));
         Assert.Equal("erase failed", exception.Message);
 
-        // Nothing was erased, so nothing was analyzed over the records still in place,
+        // The check happened first, but nothing was analyzed over the records still in place,
         // and the failure is remembered for the dashboard until a scan of the key completes.
-        Assert.Equal(0, h.Ffmpeg.VersionCheckCalls);
+        Assert.Equal(1, h.Ffmpeg.VersionCheckCalls);
         Assert.Equal(new ManualScanStatus(Queued: false, Failed: true), h.Queue.ScanStatus(h.SeasonId));
 
         await h.Scan().WaitAsync(Timeout);

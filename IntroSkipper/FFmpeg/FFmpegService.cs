@@ -56,6 +56,8 @@ internal sealed partial class FFmpegService : IFFmpegService
     // metadata tags. The cap only stops a file whose tags run to megabytes from being buffered.
     private const long VideoCodecProbeMaximumBytes = 1L * 1024 * 1024;
 
+    private const long VersionProbeMaximumBytes = 4L * 1024 * 1024;
+
     // Warnings a subtitle extraction run may log before it is killed, so a stream that logs a
     // warning per packet cannot fill memory.
     private const long SubtitleLogMaximumBytes = 1024L * 1024;
@@ -174,13 +176,26 @@ internal sealed partial class FFmpegService : IFFmpegService
         {
             async Task<string> ProbeAsync(string arguments, string bundleName)
             {
-                var output = Encoding.UTF8.GetString(await GetOutputAsync(
-                    arguments.Split(' ', StringSplitOptions.RemoveEmptyEntries),
-                    infoQuery: true,
+                var capture = await _processRunner.RunCapturedAsync(
+                    FFmpegPath,
+                    ProcessArgs(arguments.Split(' ', StringSplitOptions.RemoveEmptyEntries), "warning", infoQuery: true),
+                    VersionProbeMaximumBytes,
+                    expectedStdoutBytes: 0,
                     timeout: 15000,
-                    cancellationToken).ConfigureAwait(false));
+                    cancellationToken).ConfigureAwait(false);
+                var output = Encoding.UTF8.GetString(capture.Stdout.Span);
                 LogFfmpegOutput(_logger, arguments, output);
                 outputs.Add(new FFmpegCheckOutput(bundleName, output));
+                if (capture.Truncated)
+                {
+                    throw new InvalidDataException($"FFmpeg output for {arguments} exceeded {VersionProbeMaximumBytes} bytes");
+                }
+
+                if (capture.ExitCode != 0)
+                {
+                    throw new InvalidOperationException($"FFmpeg exited with code {capture.ExitCode} while running {arguments}");
+                }
+
                 return output;
             }
 

@@ -30,6 +30,7 @@ internal class StubFFmpegService : IFFmpegService
     private int _keyframeScanCalls;
     private int _fingerprintCalls;
     private int _probeCalls;
+    private FFmpegCheckResult _checkResult = FFmpegCheckResult.NotRun;
 
     public Func<bool>? VersionCheck { get; init; }
 
@@ -73,7 +74,9 @@ internal class StubFFmpegService : IFFmpegService
     {
         Interlocked.Increment(ref _versionCheckCalls);
         cancellationToken.ThrowIfCancellationRequested();
-        return Task.FromResult(Hook(VersionCheck)());
+        var valid = Hook(VersionCheck)();
+        _checkResult = new FFmpegCheckResult(valid ? "okay" : "chromaprint_not_supported", []);
+        return Task.FromResult(valid);
     }
 
     public virtual Task<uint[]> FingerprintAsync(QueuedEpisode episode, AnalysisMode mode, CancellationToken cancellationToken = default)
@@ -143,7 +146,7 @@ internal class StubFFmpegService : IFFmpegService
         return Task.FromResult(Hook(Subtitles)(episode));
     }
 
-    public virtual FFmpegCheckResult GetCheckResult() => FFmpegCheckResult.NotRun;
+    public virtual FFmpegCheckResult GetCheckResult() => _checkResult;
 
     private static T Hook<T>(T? hook)
         where T : Delegate

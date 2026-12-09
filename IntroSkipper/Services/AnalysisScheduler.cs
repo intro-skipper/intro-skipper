@@ -480,8 +480,14 @@ public sealed partial class AnalysisScheduler(
         }
 
         var itemIds = season.Episodes.Select(episode => episode.EpisodeId).ToHashSet();
+        var (ffmpegValid, ffmpegCheck) = await _analyzer.CheckFFmpegCapabilityAsync(cancellationToken).ConfigureAwait(false);
+        if (!ffmpegValid && ffmpegCheck.IsInconclusive)
+        {
+            throw new InvalidOperationException($"Manual scan deferred because the FFmpeg capability check was inconclusive ({ffmpegCheck.Status})");
+        }
+
         await _eraser.EraseItemsAsync(itemIds, eraseCache: true, eraseTombstones: true, cancellationToken: cancellationToken).ConfigureAwait(false);
-        await _analyzer.AnalyzeItemsAsync(NoProgress, cancellationToken, itemIds, manualScan: true).ConfigureAwait(false);
+        await _analyzer.AnalyzeItemsAsync(NoProgress, cancellationToken, itemIds, manualScan: true, precheckedFfmpegValid: ffmpegValid).ConfigureAwait(false);
     }
 
     [LoggerMessage(Level = LogLevel.Information, Message = "Starting analysis pass: {Kind}")]

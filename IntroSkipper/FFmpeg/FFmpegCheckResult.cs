@@ -11,7 +11,7 @@ namespace IntroSkipper.FFmpeg;
 public sealed record FFmpegCheckResult(string Status, IReadOnlyList<FFmpegCheckOutput> Outputs)
 {
     /// <summary>
-    /// Gets whether the check failed without establishing that FFmpeg lacks a required capability.
+    /// Gets a value indicating whether the check failed without establishing that FFmpeg lacks a required capability.
     /// </summary>
     public bool IsInconclusive => Status is "unknown" or "unknown_error" or "timed_out";
 
