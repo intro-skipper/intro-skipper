@@ -436,7 +436,7 @@ public sealed partial class AnalysisScheduler(
         lock (_lock)
         {
             _running = null;
-            if (retryChangedItems)
+            if (retryChangedItems && !_stopped)
             {
                 _changedItems.UnionWith(pass.ChangedItemIds!);
                 _changedCompletion ??= NewCompletion();
