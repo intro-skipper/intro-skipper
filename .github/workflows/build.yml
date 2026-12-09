@@ -18,8 +18,7 @@ on:
       - ready_for_review
 
 permissions:
-  contents: write
-  packages: write
+  contents: read
 
 # Serialize runs per ref so rapid successive pushes cannot publish the rolling
 # prerelease (and its manifest dispatch) out of commit order. A newer pending
@@ -35,6 +34,12 @@ jobs:
       ! startsWith(github.event.head_commit.message, 'release v')
 
     runs-on: ubuntu-latest
+
+    outputs:
+      main-version: ${{ steps.publish-values.outputs.main-version }}
+      prerelease-version: ${{ steps.publish-values.outputs.prerelease-version }}
+      git-hash: ${{ steps.publish-values.outputs.git-hash }}
+      target-abi: ${{ steps.publish-values.outputs.target-abi }}
 
     steps:
       - name: Sanitize branch name
@@ -91,7 +96,7 @@ jobs:
           if-no-files-found: error
 
       - name: Determine prerelease target ABI
-        if: startsWith(github.ref_name, '10.') || startsWith(github.ref_name, '12.') # only do a preview release on 10.x/12.x branches
+        if: startsWith(github.ref_name, '12.') # only do a preview release on 12.x branches
         run: |
           # Target the Jellyfin.Model version the plugin is built against, without any pre-release suffix.
           # Checked before the rolling prerelease is replaced, so a bad version leaves it and the manifest untouched.
@@ -102,20 +107,52 @@ jobs:
           fi
           echo "TARGET_ABI=${JELLYFIN_VERSION}.0" >> $GITHUB_ENV
 
+      - name: Export values for the publish job
+        id: publish-values
+        if: startsWith(github.ref_name, '12.') # only do a preview release on 12.x branches
+        run: |
+          {
+            echo "main-version=${MAIN_VERSION}"
+            echo "prerelease-version=${PRERELEASE_VERSION}"
+            echo "git-hash=${GIT_HASH}"
+            echo "target-abi=${TARGET_ABI}"
+          } >> "$GITHUB_OUTPUT"
+
+  # Publishing is a separate job so the build above, which also runs for pull
+  # requests, holds only a read token and no secrets.
+  publish-prerelease:
+    needs: build
+    if: github.event_name == 'push' && startsWith(github.ref_name, '12.') # only do a preview release on 12.x branches
+    runs-on: ubuntu-latest
+    environment: prerelease
+    permissions:
+      contents: write
+
+    env:
+      GH_REPO: ${{ github.repository }}
+      MAIN_VERSION: ${{ needs.build.outputs.main-version }}
+      PRERELEASE_VERSION: ${{ needs.build.outputs.prerelease-version }}
+      GIT_HASH: ${{ needs.build.outputs.git-hash }}
+      TARGET_ABI: ${{ needs.build.outputs.target-abi }}
+
+    steps:
+      - name: Download build artifact
+        uses: actions/download-artifact@v7
+        with:
+          name: IntroSkipper-${{ env.GIT_HASH }}.dll
+          path: build
+
       - name: Create archive
-        if: startsWith(github.ref_name, '10.') || startsWith(github.ref_name, '12.') # only do a preview release on 10.x/12.x branches
-        run: zip -j "intro-skipper-v${{ env.PRERELEASE_VERSION }}.zip" IntroSkipper/bin/Debug/${{ env.DOTNET_TFM }}/IntroSkipper.dll
+        run: zip -j "intro-skipper-v${PRERELEASE_VERSION}.zip" build/IntroSkipper.dll
 
       - name: Create/replace the prerelease and upload artifacts
-        if: startsWith(github.ref_name, '10.') || startsWith(github.ref_name, '12.') # only do a preview release on 10.x/12.x branches
         run: |
-          gh release delete "${{ env.MAIN_VERSION }}/prerelease" --cleanup-tag --yes || true
-          gh release create "${{ env.MAIN_VERSION }}/prerelease" "intro-skipper-v${{ env.PRERELEASE_VERSION }}.zip" --prerelease --title "v${{ env.PRERELEASE_VERSION }} (${{ env.GIT_HASH }})" --notes "Automated prerelease build of commit ${{ github.sha }}." --target ${{ env.MAIN_VERSION }}
+          gh release delete "${MAIN_VERSION}/prerelease" --cleanup-tag --yes || true
+          gh release create "${MAIN_VERSION}/prerelease" "intro-skipper-v${PRERELEASE_VERSION}.zip" --prerelease --title "v${PRERELEASE_VERSION} (${GIT_HASH})" --notes "Automated prerelease build of commit ${{ github.sha }}." --target ${{ github.sha }}
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Update prerelease manifest
-        if: startsWith(github.ref_name, '10.') || startsWith(github.ref_name, '12.') # only do a preview release on 10.x/12.x branches
         run: |
           SOURCE_URL="https://github.com/${GITHUB_REPOSITORY}/releases/download/${MAIN_VERSION}/prerelease/intro-skipper-v${PRERELEASE_VERSION}.zip"
           CHECKSUM=$(md5sum "intro-skipper-v${PRERELEASE_VERSION}.zip" | awk '{print $1}')
