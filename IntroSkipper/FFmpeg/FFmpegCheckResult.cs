@@ -20,3 +20,15 @@ public sealed record FFmpegCheckResult(string Status, IReadOnlyList<FFmpegCheckO
     /// </summary>
     public static FFmpegCheckResult NotRun { get; } = new("unknown", []);
 }
+
+/// <summary>
+/// Signals that analysis could not safely continue because an FFmpeg capability check was inconclusive.
+/// </summary>
+internal sealed class FFmpegCapabilityCheckInconclusiveException(string status)
+    : InvalidOperationException($"FFmpeg capability check was inconclusive ({status})")
+{
+    /// <summary>
+    /// Gets the status token from the failed check.
+    /// </summary>
+    public string Status { get; } = status;
+}

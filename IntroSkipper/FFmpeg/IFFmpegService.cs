@@ -28,6 +28,13 @@ public interface IFFmpegService
     Task<bool> CheckFFmpegVersionAsync(CancellationToken cancellationToken = default);
 
     /// <summary>
+    /// Checks FFmpeg and returns the result snapshot belonging to that exact probe attempt.
+    /// </summary>
+    /// <param name="cancellationToken">Cancels this caller's wait for the shared probe.</param>
+    /// <returns>The verdict and its matching result snapshot.</returns>
+    Task<(bool Valid, FFmpegCheckResult Result)> CheckFFmpegVersionWithResultAsync(CancellationToken cancellationToken = default);
+
+    /// <summary>
     /// Fingerprint a queued episode.
     /// </summary>
     /// <param name="episode">Queued episode to fingerprint.</param>

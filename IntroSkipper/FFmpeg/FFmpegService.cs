@@ -163,8 +163,12 @@ internal sealed partial class FFmpegService : IFFmpegService
     private static string FFmpegPath => Plugin.Instance?.FFmpegPath ?? "ffmpeg";
 
     /// <inheritdoc/>
-    public Task<bool> CheckFFmpegVersionAsync(CancellationToken cancellationToken = default)
-        => _versionGate.CheckAsync(cancellationToken);
+    public async Task<bool> CheckFFmpegVersionAsync(CancellationToken cancellationToken = default)
+        => (await CheckFFmpegVersionWithResultAsync(cancellationToken).ConfigureAwait(false)).Valid;
+
+    /// <inheritdoc/>
+    public Task<(bool Valid, FFmpegCheckResult Result)> CheckFFmpegVersionWithResultAsync(CancellationToken cancellationToken = default)
+        => _versionGate.CheckWithResultAsync(cancellationToken);
 
     /// <inheritdoc/>
     public FFmpegCheckResult GetCheckResult() => _versionGate.CheckResult;

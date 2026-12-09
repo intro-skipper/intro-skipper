@@ -70,13 +70,16 @@ internal class StubFFmpegService : IFFmpegService
     /// <summary>Gets the credits window start of the most recent keyframe scan.</summary>
     public double? LastKeyframeScanStart { get; private set; }
 
-    public virtual Task<bool> CheckFFmpegVersionAsync(CancellationToken cancellationToken = default)
+    public virtual async Task<bool> CheckFFmpegVersionAsync(CancellationToken cancellationToken = default)
+        => (await CheckFFmpegVersionWithResultAsync(cancellationToken).ConfigureAwait(false)).Valid;
+
+    public virtual Task<(bool Valid, FFmpegCheckResult Result)> CheckFFmpegVersionWithResultAsync(CancellationToken cancellationToken = default)
     {
         Interlocked.Increment(ref _versionCheckCalls);
         cancellationToken.ThrowIfCancellationRequested();
         var valid = Hook(VersionCheck)();
         _checkResult = new FFmpegCheckResult(valid ? "okay" : "chromaprint_not_supported", []);
-        return Task.FromResult(valid);
+        return Task.FromResult((valid, _checkResult));
     }
 
     public virtual Task<uint[]> FingerprintAsync(QueuedEpisode episode, AnalysisMode mode, CancellationToken cancellationToken = default)
