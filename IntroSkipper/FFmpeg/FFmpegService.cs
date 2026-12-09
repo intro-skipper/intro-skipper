@@ -82,9 +82,8 @@ internal sealed partial class FFmpegService : IFFmpegService
     // them: healthy streams with dependent slices log it on every skipped frame.
     internal static readonly string[] SliceStructureErrors = ["entry_point_offset table is corrupted", "WPP ctb addresses are wrong", "Previous slice segment missing"];
 
-    // Generous: the probe is four fast ffmpeg info queries, each capped at 2 s of process-exit
-    // wait (see ProbeFFmpegVersionAsync), so ~8 s covers a healthy run, but the output drain
-    // is awaited before that cap applies.
+    // Generous: four ffmpeg info queries can be slow on cold or low-power systems. The outer
+    // gate bounds the whole check, while each process also has its own exit timeout.
     private static readonly TimeSpan DefaultVersionProbeTimeout = TimeSpan.FromMinutes(2);
 
     // Probed in order; the first unmet requirement decides the check status. The output of every
@@ -178,7 +177,7 @@ internal sealed partial class FFmpegService : IFFmpegService
                 var output = Encoding.UTF8.GetString(await GetOutputAsync(
                     arguments.Split(' ', StringSplitOptions.RemoveEmptyEntries),
                     infoQuery: true,
-                    timeout: 2000,
+                    timeout: 15000,
                     cancellationToken).ConfigureAwait(false));
                 LogFfmpegOutput(_logger, arguments, output);
                 outputs.Add(new FFmpegCheckOutput(bundleName, output));

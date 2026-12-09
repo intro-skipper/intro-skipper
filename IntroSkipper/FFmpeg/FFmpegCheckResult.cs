@@ -6,10 +6,15 @@ namespace IntroSkipper.FFmpeg;
 /// <summary>
 /// Outcome of the most recent FFmpeg capability check, as shown in the support bundle.
 /// </summary>
-/// <param name="Status">Status token: <c>okay</c>, <c>unknown</c> before the first check has run, or the name of the failed requirement.</param>
+/// <param name="Status">Status token: <c>okay</c>, <c>unknown</c> before the first check, <c>unknown_error</c> or <c>timed_out</c> for an inconclusive check, or the name of a requirement the completed check found missing.</param>
 /// <param name="Outputs">Raw output of every probe that ran, in check order.</param>
 public sealed record FFmpegCheckResult(string Status, IReadOnlyList<FFmpegCheckOutput> Outputs)
 {
+    /// <summary>
+    /// Gets whether the check failed without establishing that FFmpeg lacks a required capability.
+    /// </summary>
+    public bool IsInconclusive => Status is "unknown" or "unknown_error" or "timed_out";
+
     /// <summary>
     /// Gets the result reported before <see cref="IFFmpegService.CheckFFmpegVersionAsync"/> has run.
     /// </summary>

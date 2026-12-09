@@ -17,7 +17,9 @@ public interface IFFmpegService
     /// <summary>
     /// Check that the installed version of ffmpeg supports chromaprint. A successful
     /// probe is memoized for the service lifetime; a failed probe is retried on the
-    /// next call so a repaired ffmpeg installation is observed without a restart.
+    /// next call so a repaired ffmpeg installation is observed without a restart. A
+    /// caller can inspect <see cref="GetCheckResult"/> to distinguish a completed
+    /// incompatible-build result from an inconclusive probe failure.
     /// </summary>
     /// <param name="cancellationToken">Cancels this caller's wait for the shared probe. The probe
     /// itself is never canceled by a caller: it runs on a bounded service-owned lifetime, so an

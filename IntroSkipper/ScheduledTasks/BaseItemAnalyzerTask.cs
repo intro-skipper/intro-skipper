@@ -83,6 +83,14 @@ public partial class BaseItemAnalyzerTask(
 
         var (modes, ffmpegValid) = await StartRunAsync(cancellationToken).ConfigureAwait(false);
 
+        var ffmpegCheck = _ffmpegService.GetCheckResult();
+        if (!ffmpegValid && ffmpegCheck.IsInconclusive)
+        {
+            LogFFmpegCheckInconclusive(_logger, ffmpegCheck.Status);
+            progress.Report(100);
+            return;
+        }
+
         // A scoped run resolves only the series and movies owning the requested items. A
         // full run resolves every series and movie.
         var scope = itemIds?.ToHashSet();
@@ -196,6 +204,9 @@ public partial class BaseItemAnalyzerTask(
 
         return (modes, ffmpegValid);
     }
+
+    [LoggerMessage(Level = LogLevel.Warning, Message = "Skipping analysis because the FFmpeg capability check was inconclusive ({Status}); run the scan again to retry")]
+    private static partial void LogFFmpegCheckInconclusive(ILogger logger, string status);
 
     /// <summary>
     /// Verifies one season against the stored analysis state, reopens what a replaced file
