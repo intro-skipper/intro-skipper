@@ -67,16 +67,60 @@ public sealed partial class IntroSkipperDatabase
     }
 
     /// <summary>
-    /// Records the items as analyzed for the mode under both record hashes and each item's file
+    /// Records the items as analyzed for the mode under the configuration hash and each item's file
     /// version, whether or not segments were found, replacing any earlier record of the same item
     /// and mode.
     /// </summary>
     /// <param name="mode">Analysis mode.</param>
     /// <param name="items">Items that were analyzed, each with the file version it was analyzed at (null when unknown).</param>
-    /// <param name="hashes">The configuration and keep hashes the mode ran under.</param>
+    /// <param name="configHash">Configuration hash used for the analysis.</param>
+    /// <param name="cancellationToken">Cancellation token.</param>
+    /// <returns>A <see cref="Task"/> representing the asynchronous operation.</returns>
+    public Task MarkItemsAnalyzedAsync(AnalysisMode mode, IEnumerable<(Guid ItemId, long? FileVersion)> items, string configHash, CancellationToken cancellationToken = default)
+        => MarkItemsAnalyzedAsync(
+            mode,
+            items.Select(item => (item.ItemId, item.FileVersion, (string?)null, (double?)null)),
+            new RecordHashes(configHash, string.Empty),
+            cancellationToken);
+
+    /// <summary>
+    /// Records both hashes for analysis results together with each item's shortcut target and
+    /// probed duration. These values let shortcut analysis detect target replacement and reuse
+    /// duration probes.
+    /// </summary>
+    /// <param name="mode">Analysis mode.</param>
+    /// <param name="items">Items with their file version, resolved shortcut path, and duration.</param>
+    /// <param name="hashes">Configuration and keep hashes used for the analysis.</param>
+    /// <param name="cancellationToken">Cancellation token.</param>
+    /// <returns>A task representing the asynchronous operation.</returns>
+    public Task MarkItemsAnalyzedAsync(AnalysisMode mode, IEnumerable<(Guid ItemId, long? FileVersion)> items, RecordHashes hashes, CancellationToken cancellationToken = default)
+        => MarkItemsAnalyzedAsync(
+            mode,
+            items.Select(item => (item.ItemId, item.FileVersion, (string?)null, (double?)null)),
+            hashes,
+            cancellationToken);
+
+    /// <summary>
+    /// Records analysis results together with each item's shortcut target and probed duration.
+    /// These values let shortcut analysis detect target replacement and reuse duration probes.
+    /// </summary>
+    /// <param name="mode">Analysis mode.</param>
+    /// <param name="items">Items with their file version, resolved shortcut path, and duration.</param>
+    /// <param name="configHash">Configuration hash used for the analysis.</param>
+    /// <param name="cancellationToken">Cancellation token.</param>
+    /// <returns>A task representing the asynchronous operation.</returns>
+    public Task MarkItemsAnalyzedAsync(AnalysisMode mode, IEnumerable<(Guid ItemId, long? FileVersion, string? ShortcutPath, double? Duration)> items, string configHash, CancellationToken cancellationToken = default)
+        => MarkItemsAnalyzedAsync(mode, items, new RecordHashes(configHash, string.Empty), cancellationToken);
+
+    /// <summary>
+    /// Records both hashes and shortcut identity for the items analyzed in this pass.
+    /// </summary>
+    /// <param name="mode">Analysis mode.</param>
+    /// <param name="items">Items with file version, resolved shortcut path, and duration.</param>
+    /// <param name="hashes">Configuration and keep hashes used for the analysis.</param>
     /// <param name="cancellationToken">Cancellation token.</param>
     /// <returns>A task that completes when the records are committed in one transaction.</returns>
-    public Task MarkItemsAnalyzedAsync(AnalysisMode mode, IEnumerable<(Guid ItemId, long? FileVersion)> items, RecordHashes hashes, CancellationToken cancellationToken = default)
+    public Task MarkItemsAnalyzedAsync(AnalysisMode mode, IEnumerable<(Guid ItemId, long? FileVersion, string? ShortcutPath, double? Duration)> items, RecordHashes hashes, CancellationToken cancellationToken = default)
     {
         var rows = items.DistinctBy(item => item.ItemId).ToArray();
         if (rows.Length == 0)
@@ -86,12 +130,12 @@ public sealed partial class IntroSkipperDatabase
 
         var statements = MultiRowSql.Statements(
             rows,
-            item => [item.ItemId, item.FileVersion],
-            p => $"({p[0]}, {{0}}, {{1}}, {p[1]}, {{2}})",
+            item => [item.ItemId, item.FileVersion, item.ShortcutPath, item.Duration],
+            p => $"({p[0]}, {{0}}, {{1}}, {p[1]}, {p[2]}, {p[3]}, {{2}})",
             values => $"""
-                INSERT INTO "AnalyzedItems" ("ItemId", "Type", "ConfigHash", "FileVersion", "KeepHash")
+                INSERT INTO "AnalyzedItems" ("ItemId", "Type", "ConfigHash", "FileVersion", "ShortcutPath", "Duration", "KeepHash")
                 VALUES {values}
-                ON CONFLICT("ItemId", "Type") DO UPDATE SET "ConfigHash" = excluded."ConfigHash", "FileVersion" = excluded."FileVersion", "KeepHash" = excluded."KeepHash"
+                ON CONFLICT("ItemId", "Type") DO UPDATE SET "ConfigHash" = excluded."ConfigHash", "FileVersion" = excluded."FileVersion", "ShortcutPath" = excluded."ShortcutPath", "Duration" = excluded."Duration", "KeepHash" = excluded."KeepHash"
                 """,
             (int)mode,
             hashes.ConfigHash,

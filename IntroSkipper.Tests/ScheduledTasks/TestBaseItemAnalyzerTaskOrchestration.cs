@@ -79,7 +79,7 @@ public sealed class TestBaseItemAnalyzerTaskOrchestration
 
         Assert.Equal(subtitleEnabled ? 0 : episodes.Length, ffmpeg.FingerprintCalls);
         Assert.All(episodes, episode => Assert.Equal(
-            subtitleEnabled ? EpisodeState.Analyzed : EpisodeState.NotAnalyzed,
+            subtitleEnabled ? EpisodeState.Analyzed : EpisodeState.NoSegments,
             episode.GetAnalyzed(AnalysisMode.Recap)));
         foreach (var episode in episodes)
         {

@@ -8,8 +8,9 @@ namespace IntroSkipper.Data;
 
 /// <summary>
 /// Process-wide warnings shown in the support bundle. Fingerprint failures are kept as a bounded list of
-/// descriptions naming the file, cleared when a full library scan starts, so the bundle reports the
-/// failures since the last full scan. Safe to call from parallel analysis.
+/// descriptions naming the item by id, cleared when a full library scan starts, so the bundle reports
+/// the failures since the last full scan without exposing media names or paths. Safe to call from parallel
+/// analysis.
 /// </summary>
 internal static class WarningManager
 {
