@@ -10,7 +10,7 @@ using IntroSkipper.Data;
 using IntroSkipper.Manager;
 using Xunit;
 
-public sealed class TestQueueVerifier
+public sealed class TestShortcutQueueVerifier
 {
     [Fact]
     public void Classify_ReopensShortcutWhenItsResolvedTargetChanges()
