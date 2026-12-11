@@ -76,4 +76,12 @@ public sealed class DbAnalyzedItem
     /// Gets the duration probed for the resolved shortcut target, in seconds.
     /// </summary>
     public double? Duration { get; private set; }
+
+    /// <summary>
+    /// Gets the keep hash the record was written or last confirmed under
+    /// (<c>ConfigHasher.Keep</c>). Null when the record predates the column, came from the legacy
+    /// import or was re-armed by a segment restore. Empty when a re-check request found it null.
+    /// Written only by the facade's set-based statements.
+    /// </summary>
+    public string? KeepHash { get; private set; }
 }

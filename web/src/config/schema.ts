@@ -16,6 +16,12 @@ export const configSchema = {
         description:
             'If enabled, new media will be automatically analyzed for skippable segments when added to the library<br/><br/>Note: To configure the scheduled task, see <a href="#/dashboard/tasks">scheduled tasks</a>.',
     },
+    KeepExistingAnalysis: {
+        kind: "checkbox",
+        label: "Keep existing analysis when settings change",
+        description:
+            "Plugin updates and setting changes no longer reanalyze media that is already analyzed. New or replaced media, subtitle file changes and season edits are still analyzed.",
+    },
     ReanalyzeSettledSeasons: {
         kind: "checkbox",
         label: "Re-analyze settled seasons",

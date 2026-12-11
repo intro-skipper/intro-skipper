@@ -337,7 +337,7 @@ public sealed partial class IntroSkipperDatabase
             .ConfigureAwait(false);
 
         return new SeasonQueueSnapshot(
-            analyzed.ToDictionary(a => (a.ItemId, a.Type), a => new AnalysisRecord(a.ConfigHash, a.FileVersion, a.ShortcutPath, a.Duration)),
+            analyzed.ToDictionary(a => (a.ItemId, a.Type), a => new AnalysisRecord(a.ConfigHash, a.FileVersion, a.KeepHash, a.ShortcutPath, a.Duration)),
             analyzerActions,
             segments
                 .GroupBy(s => s.ItemId)

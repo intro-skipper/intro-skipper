@@ -137,6 +137,12 @@ public class PluginConfiguration : BasePluginConfiguration
     public bool AutoDetectIntros { get; set; } = true;
 
     /// <summary>
+    /// Gets or sets a value indicating whether existing analysis is kept when the plugin or its
+    /// plugin-wide settings change.
+    /// </summary>
+    public bool KeepExistingAnalysis { get; set; }
+
+    /// <summary>
     /// Gets or sets a value indicating whether a whole season should be re-analyzed once it stops
     /// receiving new episodes. Audio fingerprint detection compares episodes against each other, so
     /// segments first derived from a partial season improve once the rest of the season is present.

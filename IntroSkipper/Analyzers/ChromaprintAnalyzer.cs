@@ -246,6 +246,20 @@ internal sealed partial class ChromaprintAnalyzer(
                     && !episodeAnalysisQueue.Contains(episode)));
         }
 
+        // In regular passes, compare every open episode with its immediate numbered
+        // neighbours, including settled siblings without cached fingerprints. Shortcut batches
+        // remain bounded: they can use selected targets and cached siblings, but do not probe an
+        // unselected remote item solely to widen comparison context.
+        var open = episodeAnalysisQueue.Where(episode => episode.NeedsAnalysis(mode)).ToList();
+        var compared = episodeAnalysisQueue.Select(episode => episode.EpisodeId).ToHashSet();
+        var regularPass = analysisQueue.All(episode => episode.IsAnalysisTarget);
+        episodeAnalysisQueue.AddRange(analysisQueue.Where(episode =>
+            !compared.Contains(episode.EpisodeId)
+            && open.Any(candidate => Math.Abs(episode.EpisodeNumber - candidate.EpisodeNumber) <= 1)
+            && (regularPass
+                || (episode.IsAnalysisTarget && episode.NeedsAnalysis(mode))
+                || (!episode.FileChanged && _cacheService.HasCachedFingerprint(episode, mode)))));
+
         _analysisMode = mode;
 
         // Cache of all fingerprints for this season.

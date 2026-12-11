@@ -19,7 +19,7 @@ public sealed class TestQueueVerifier
         var snapshot = new SeasonQueueSnapshot(
             new Dictionary<(Guid, AnalysisMode), AnalysisRecord>
             {
-                [(itemId, AnalysisMode.Introduction)] = new AnalysisRecord("hash", 1, "/remote/old.mkv", 120),
+                [(itemId, AnalysisMode.Introduction)] = new AnalysisRecord("hash", 1, ShortcutPath: "/remote/old.mkv", Duration: 120),
             },
             new Dictionary<AnalysisMode, AnalyzerAction>(),
             new Dictionary<Guid, IReadOnlySet<AnalysisMode>>(),

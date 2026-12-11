@@ -38,6 +38,8 @@ namespace IntroSkipper.Migrations
                     b.Property<double?>("Duration")
                         .HasColumnType("REAL");
 
+                    b.Property<string>("KeepHash")
+                        .HasColumnType("TEXT");
                     b.HasKey("ItemId", "Type");
 
                     b.ToTable("AnalyzedItems", (string)null);
