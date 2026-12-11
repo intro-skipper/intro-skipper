@@ -298,7 +298,7 @@ public partial class BaseItemAnalyzerTask(
             episode.SubtitlePreviewDetectionOverride = overrides.SubtitlePreviewDetection;
         }
 
-        var episodes = await VerifyQueueAsync(season.Episodes, modes, ffmpegValid, shortcutsOnly, season.AnalysisItemIds, cancellationToken).ConfigureAwait(false);
+        var episodes = await VerifyQueueAsync(season.Episodes, modes, ffmpegValid, shortcutsOnly, season.AnalysisItemIds, manualScan, cancellationToken).ConfigureAwait(false);
         var analysisTargets = episodes.Where(episode => episode.IsAnalysisTarget).ToArray();
         if (season.Episodes.Count > 0 && !ShouldCreateCreditsDerivedPreview(season.Episodes[0], Config))
         {
@@ -723,6 +723,7 @@ public partial class BaseItemAnalyzerTask(
     /// <param name="ffmpegValid">Whether ffmpeg supports chromaprint.</param>
     /// <param name="shortcutsOnly">Whether to verify only shortcut media.</param>
     /// <param name="analysisItemIds">Optional shortcut ids selected as analysis targets while the rest of the season remains comparison context.</param>
+    /// <param name="manualScan">Whether an explicit manual scan requested this season.</param>
     /// <param name="cancellationToken">Cancellation token.</param>
     /// <returns>The episodes that exist and are not excluded, classified per mode.</returns>
     internal async Task<IReadOnlyList<QueuedEpisode>> VerifyQueueAsync(
@@ -731,6 +732,7 @@ public partial class BaseItemAnalyzerTask(
         bool ffmpegValid,
         bool shortcutsOnly = false,
         IReadOnlySet<Guid>? analysisItemIds = null,
+        bool manualScan = false,
         CancellationToken cancellationToken = default)
     {
         if (candidates.Count == 0)
@@ -790,7 +792,7 @@ public partial class BaseItemAnalyzerTask(
                     || (candidate.IsShortcut
                         && (analysisItemIds is null || analysisItemIds.Contains(candidate.EpisodeId)));
 
-                if (!shortcutsOnly && candidate.IsShortcut)
+                if (!shortcutsOnly && candidate.IsShortcut && !manualScan)
                 {
                     continue;
                 }
