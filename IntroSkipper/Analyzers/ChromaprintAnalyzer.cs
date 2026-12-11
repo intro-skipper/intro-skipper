@@ -235,10 +235,10 @@ internal sealed partial class ChromaprintAnalyzer(
             return new ChromaprintCandidates(seasonIntros, fingerprintFailures, previewBoundaryChanges, comparisonIncomplete);
         }
 
+        var regularPass = analysisQueue.All(episode => episode.IsAnalysisTarget);
         if (episodeAnalysisQueue.Count == 1)
         {
             var currentEpisode = episodeAnalysisQueue[0];
-            var regularPass = analysisQueue.All(episode => episode.IsAnalysisTarget);
             episodeAnalysisQueue.AddRange(analysisQueue
                 .Where(episode => (regularPass || episode.IsAnalysisTarget)
                     && episode != currentEpisode
@@ -252,7 +252,6 @@ internal sealed partial class ChromaprintAnalyzer(
         // unselected remote item solely to widen comparison context.
         var open = episodeAnalysisQueue.Where(episode => episode.NeedsAnalysis(mode)).ToList();
         var compared = episodeAnalysisQueue.Select(episode => episode.EpisodeId).ToHashSet();
-        var regularPass = analysisQueue.All(episode => episode.IsAnalysisTarget);
         episodeAnalysisQueue.AddRange(analysisQueue.Where(episode =>
             !compared.Contains(episode.EpisodeId)
             && open.Any(candidate => Math.Abs(episode.EpisodeNumber - candidate.EpisodeNumber) <= 1)
