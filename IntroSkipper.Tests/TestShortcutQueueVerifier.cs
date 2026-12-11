@@ -32,7 +32,13 @@ public sealed class TestShortcutQueueVerifier
             FileVersion = 1,
         };
 
-        new QueueVerifier(new PluginConfiguration(), [AnalysisMode.Introduction], snapshot, ffmpegValid: false).Classify(candidate);
+        var verifier = new QueueVerifier(
+            new PluginConfiguration(),
+            [AnalysisMode.Introduction],
+            snapshot,
+            ffmpegValid: false,
+            new SeasonHashInputs(string.Empty));
+        verifier.Classify(candidate);
 
         Assert.True(candidate.FileChanged);
         Assert.Equal(EpisodeState.NotAnalyzed, candidate.GetAnalyzed(AnalysisMode.Introduction));
