@@ -1323,6 +1323,29 @@ public sealed class TestCacheOperations
             software => Assert.Contains("-vf format=yuv420p,showinfo", software, StringComparison.Ordinal));
     }
 
+    /// <summary>
+    /// ffmpeg leaves showinfo's context off a header that follows the HEVC decoder's unfinished line
+    /// about Dolby Vision metadata, so its frame arrives unannounced. The scan runs again with that
+    /// metadata taken out. Other codecs never carry it, so their scan fails at once.
+    /// </summary>
+    [Theory]
+    [InlineData("hevc", 2)]
+    [InlineData("h264", 1)]
+    public async Task KeyframeScan_RunsHevcAgainWithoutDolbyVisionMetadataWhenAHeaderIsLost(string codec, int expectedRuns)
+    {
+        using var scope = new CachingPluginScope();
+        var log = PageLog(0).Replace("[showinfo@TOKEN @ 0x1] n:", "[hevc @ 0x1] Unexpected RPU formatn:", StringComparison.Ordinal);
+        using var ffmpeg = new FakeFfmpegScript(log, Frame, probe: ProbeLog(codec, "yuv420p10le"));
+        var logger = new ScanLogger();
+
+        await Assert.ThrowsAsync<InvalidDataException>(() => scope.CreateFFmpegService(logger).ScanKeyframesAsync(FailedRunEpisode(), scope.Config));
+
+        var runs = logger.Processes.Where(process => process.Contains("rawvideo", StringComparison.Ordinal)).ToArray();
+        Assert.Equal(expectedRuns, runs.Length);
+        Assert.DoesNotContain("-bsf:v", runs[0], StringComparison.Ordinal);
+        Assert.All(runs.Skip(1), run => Assert.Contains("-bsf:v filter_units=remove_types=62", run, StringComparison.Ordinal));
+    }
+
     private static QueuedEpisode FailedRunEpisode() => new() { EpisodeId = Guid.NewGuid(), Path = "episode.mkv", Duration = 330, CreditsFingerprintStart = 5, CreditsFingerprintEnd = 35 };
 
     private static Task RunScan(FFmpegService service, string scan, QueuedEpisode episode, PluginConfiguration config) => scan switch
