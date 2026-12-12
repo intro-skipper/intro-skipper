@@ -201,8 +201,8 @@ public sealed partial class IntroSkipperDatabase
             modes,
             preserveSubtitleModes,
             preserveAutomaticModes: [],
-            cancellationToken: cancellationToken,
-            preserveAnalysisRecords: false);
+            preserveAnalysisRecords: false,
+            cancellationToken: cancellationToken);
 
     /// <summary>
     /// Resets analysis records and automatic rows, optionally retaining selected automatic
@@ -220,8 +220,8 @@ public sealed partial class IntroSkipperDatabase
         IReadOnlyCollection<AnalysisMode> modes,
         IReadOnlyCollection<AnalysisMode>? preserveSubtitleModes,
         IReadOnlyCollection<AnalysisMode> preserveAutomaticModes,
-        CancellationToken cancellationToken = default,
-        bool preserveAnalysisRecords = false)
+        bool preserveAnalysisRecords = false,
+        CancellationToken cancellationToken = default)
     {
         var ids = itemIds.Distinct().ToArray();
         var modeArray = modes.ToArray();
@@ -270,6 +270,7 @@ public sealed partial class IntroSkipperDatabase
                     .ExecuteDeleteAsync(cancellationToken)
                     .ConfigureAwait(false);
             }
+
             await db.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
             await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
         }

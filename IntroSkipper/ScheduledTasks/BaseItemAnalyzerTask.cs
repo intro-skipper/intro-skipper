@@ -353,8 +353,8 @@ public partial class BaseItemAnalyzerTask(
                     AllModes,
                     preserveSubtitleModes: null,
                     preserveAutomaticModes: [],
-                    cancellationToken: cancellationToken,
-                    preserveAnalysisRecords: true).ConfigureAwait(false);
+                    preserveAnalysisRecords: true,
+                    cancellationToken: cancellationToken).ConfigureAwait(false);
             }
 
             foreach (var episode in changedEpisodes)
@@ -432,7 +432,7 @@ public partial class BaseItemAnalyzerTask(
                     settledResetModes,
                     GetSubtitleModesToPreserve(settledResetModes, seasonStates, episodes),
                     preserveAutomaticModes,
-                    cancellationToken).ConfigureAwait(false);
+                    cancellationToken: cancellationToken).ConfigureAwait(false);
 
                 foreach (var episode in analysisTargets)
                 {
@@ -907,6 +907,7 @@ public partial class BaseItemAnalyzerTask(
             {
                 duration ??= CachedShortcutDuration(snapshot, candidate);
             }
+
             if (duration is null
                 && !forceProbeIds.Contains(candidate.EpisodeId)
                 && !HasPreviousShortcutIdentity(snapshot, candidate)
