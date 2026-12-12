@@ -311,7 +311,13 @@ internal sealed partial class FFmpegService : IFFmpegService
             // showinfo header behind it can't be told from a line the file printed, so it is lost.
             LogDolbyVisionRetried(_logger, episode.Path, episode.EpisodeId, ex.Message);
             software = [.. WithoutDolbyVisionMetadata, .. software];
-            (pages, sliceStructureError) = (await RunRawPagePipeAsync(software).ConfigureAwait(false)).Output;
+            ((pages, sliceStructureError), var exitCode) = await RunRawPagePipeAsync(software).ConfigureAwait(false);
+            if (exitCode != 0 && pages.Length == 0)
+            {
+                // The run failed before its first frame, as when ffmpeg has no such filter. Its empty
+                // result must not be cached, so the first run's error stands.
+                throw;
+            }
         }
 
         if (sliceStructureError && WithoutSliceThreads(software) is { } frameThreaded)
