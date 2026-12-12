@@ -131,7 +131,8 @@ internal sealed partial class ChromaprintAnalyzer(
         foreach (var episode in analysisQueue.Where(e => e.IsAnalysisTarget
             && e.NeedsAnalysis(mode)
             && !fingerprintFailures.Contains(e.EpisodeId)
-            && !result.ComparisonIncomplete.Contains(e.EpisodeId)))
+            && !result.ComparisonIncomplete.Contains(e.EpisodeId)
+            && e.GetAnalyzed(mode) != EpisodeState.AnalysisFailed))
         {
             episode.SetComparisonPending(mode, false);
             episode.SetAnalyzed(mode, EpisodeState.NoSegments);
