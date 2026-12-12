@@ -314,6 +314,53 @@ public sealed class TestCacheOperations
     }
 
     [Fact]
+    public void CachedContextFingerprint_ReusesStreamSelectedUnderMatchingPolicy()
+    {
+        var episode = new QueuedEpisode
+        {
+            EpisodeId = Guid.NewGuid(),
+            Path = "/does/not/exist.mkv",
+            IntroFingerprintEnd = 600,
+        };
+        uint[] fingerprint = [111u, 222u, 333u];
+        using var scope = new CachingPluginScope();
+        scope.Config.PreferredAudioLanguage = "eng";
+        scope.Config.PreferAudioStreamWithMostChannels = false;
+        var variant = ConfigHasher.StreamSelectionCacheVariant(scope.Config, "stream-index=3");
+        var hash = ConfigHasher.DetectionCache(scope.Config, CacheEntryType.Chromaprint, AnalysisMode.Introduction, variant);
+        scope.SeedRow(episode.EpisodeId, AnalysisMode.Introduction, CacheEntryType.Chromaprint, DetectionCacheService.CompressBrotli(fingerprint), 0, 600, hash);
+
+        Assert.True(scope.CacheService.TryReadCachedFingerprint(episode, AnalysisMode.Introduction, out var cached));
+        Assert.Equal(fingerprint, cached);
+    }
+
+    [Fact]
+    public void CachedContextFingerprint_RejectsUnresolvedOrDifferentSelectionPolicy()
+    {
+        var episode = new QueuedEpisode
+        {
+            EpisodeId = Guid.NewGuid(),
+            Path = "/does/not/exist.mkv",
+            IntroFingerprintEnd = 600,
+        };
+        using var scope = new CachingPluginScope();
+        scope.Config.PreferredAudioLanguage = "eng";
+        scope.Config.PreferAudioStreamWithMostChannels = false;
+        var unresolvedVariant = ConfigHasher.StreamSelectionCacheVariant(scope.Config, "selection-unresolved");
+        var unresolvedHash = ConfigHasher.DetectionCache(scope.Config, CacheEntryType.Chromaprint, AnalysisMode.Introduction, unresolvedVariant);
+        scope.SeedRow(episode.EpisodeId, AnalysisMode.Introduction, CacheEntryType.Chromaprint, DetectionCacheService.CompressBrotli<uint[]>([111u, 222u]), 0, 600, unresolvedHash);
+
+        Assert.False(scope.CacheService.TryReadCachedFingerprint(episode, AnalysisMode.Introduction, out _));
+
+        var selectedVariant = ConfigHasher.StreamSelectionCacheVariant(scope.Config, "stream-index=3");
+        var selectedHash = ConfigHasher.DetectionCache(scope.Config, CacheEntryType.Chromaprint, AnalysisMode.Introduction, selectedVariant);
+        scope.SeedRow(episode.EpisodeId, AnalysisMode.Introduction, CacheEntryType.Chromaprint, DetectionCacheService.CompressBrotli<uint[]>([111u, 222u]), 0, 600, selectedHash);
+        scope.Config.PreferredAudioLanguage = "jpn";
+
+        Assert.False(scope.CacheService.TryReadCachedFingerprint(episode, AnalysisMode.Introduction, out _));
+    }
+
+    [Fact]
     public async Task CachedFingerprint_RemainsUsableWhenProcessingSettingsChange()
     {
         var episode = new QueuedEpisode

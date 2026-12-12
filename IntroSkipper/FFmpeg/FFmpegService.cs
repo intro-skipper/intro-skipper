@@ -1413,7 +1413,9 @@ internal sealed partial class FFmpegService : IFFmpegService
             preferredLanguage,
             configuration.PreferAudioStreamWithMostChannels,
             cancellationToken).ConfigureAwait(false);
-        var cacheVariant = streamSelection?.CacheVariant;
+        var cacheVariant = streamSelection is null
+            ? ConfigHasher.StreamSelectionCacheVariant(configuration, "selection-unresolved")
+            : ConfigHasher.StreamSelectionCacheVariant(configuration, streamSelection.CacheVariant);
 
         // Rows written before stream selection existed came from FFmpeg's default stream, so
         // they are only reusable when that is still the effective stream.
@@ -1426,6 +1428,9 @@ internal sealed partial class FFmpegService : IFFmpegService
         if (_cacheService.TryRead(episode.EpisodeId, cacheMode, CacheEntryType.Chromaprint, start, end, configuration, out uint[] cachedFingerprint, cacheVariant, LegacyConfigHash(cacheMode)))
         {
             cancellationToken.ThrowIfCancellationRequested();
+            // A successful live stream resolution validates older rows too. Restamp the row
+            // with its selection policy so shortcut batches can reuse it without probing.
+            _cacheService.Write(episode.EpisodeId, cacheMode, CacheEntryType.Chromaprint, start, end, configuration, cachedFingerprint, cacheVariant);
             return cachedFingerprint;
         }
 

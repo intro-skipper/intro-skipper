@@ -42,6 +42,7 @@ public sealed partial class DetectionCacheService(ILogger<DetectionCacheService>
     /// <param name="result">When this method returns, contains the cached result array, or an empty array if the cache was missed. This parameter is treated as uninitialized.</param>
     /// <param name="cacheVariant">Optional effective stream identity for stream-sensitive cache entries.</param>
     /// <param name="legacyConfigHash">Pre-stream-selection hash to accept as well, when the caller knows the row's stream is still the effective one.</param>
+    /// <param name="acceptMatchingStreamSelectionPolicy">Whether to accept a stream-scoped row whose stored selection policy matches, when its effective stream cannot be resolved without probing.</param>
     /// <returns><see langword="true"/> if a valid cache entry was found; otherwise, <see langword="false"/>.</returns>
     public bool TryRead<T>(
         Guid itemId,
@@ -52,7 +53,8 @@ public sealed partial class DetectionCacheService(ILogger<DetectionCacheService>
         PluginConfiguration config,
         out T[] result,
         string? cacheVariant = null,
-        string? legacyConfigHash = null)
+        string? legacyConfigHash = null,
+        bool acceptMatchingStreamSelectionPolicy = false)
     {
         result = [];
 
@@ -69,18 +71,25 @@ public sealed partial class DetectionCacheService(ILogger<DetectionCacheService>
             }
 
             var expectedHash = ConfigHasher.DetectionCache(config, type, mode, cacheVariant);
-            var hashMatches = string.IsNullOrEmpty(entry.ConfigHash)
-                || string.Equals(entry.ConfigHash, expectedHash, StringComparison.Ordinal)
+            var hashMatches = string.Equals(entry.ConfigHash, expectedHash, StringComparison.Ordinal)
                 || string.Equals(entry.ConfigHash, legacyConfigHash, StringComparison.Ordinal);
+            if (!acceptMatchingStreamSelectionPolicy)
+            {
+                hashMatches |= string.IsNullOrEmpty(entry.ConfigHash);
+            }
 
-            // Chromaprint rows contain raw fingerprint points.  Older releases also put
+            // Chromaprint rows contain raw fingerprint points. Older releases also put
             // processing settings in their hash, so a changed comparison setting must not
-            // discard an otherwise valid fingerprint. Stream-scoped rows are accepted only
-            // when their effective stream matches; unscoped rows must match the explicitly
-            // recognized legacy hash supplied by the fingerprint caller.
+            // discard an otherwise valid fingerprint. Ordinary reads validate the effective
+            // stream; comparison-context reads may instead validate the stored selection policy.
+            // Unscoped rows require the explicitly recognized legacy hash.
             if (!hashMatches && type == CacheEntryType.Chromaprint)
             {
                 hashMatches = ConfigHasher.IsStreamScopedDetectionCacheHashFor(entry.ConfigHash, cacheVariant);
+                if (!hashMatches && acceptMatchingStreamSelectionPolicy)
+                {
+                    hashMatches = ConfigHasher.IsStreamScopedDetectionCacheHashForSelectionPolicy(entry.ConfigHash, config);
+                }
             }
 
             if (!hashMatches)
@@ -163,10 +172,9 @@ public sealed partial class DetectionCacheService(ILogger<DetectionCacheService>
     }
 
     /// <summary>
-    /// Reads a cached fingerprint for comparison context without probing the media. This path
-    /// accepts only rows whose stream is known to be FFmpeg's default most-channels selection.
-    /// A preferred language or a policy that needs stream resolution requires a live probe
-    /// before its cache variant can be trusted.
+    /// Reads a cached fingerprint for comparison context without probing the media. Rows written
+    /// with stream-selection metadata are reusable when that policy still matches; older rows
+    /// without the metadata are accepted only for FFmpeg's default most-channels selection.
     /// </summary>
     /// <param name="episode">The unselected comparison episode.</param>
     /// <param name="mode">The analysis mode.</param>
@@ -176,15 +184,17 @@ public sealed partial class DetectionCacheService(ILogger<DetectionCacheService>
     {
         fingerprint = [];
         var config = Plugin.Instance?.Configuration ?? new PluginConfiguration();
-        if ((episode.IsShortcut && !TryReadShortcutDuration(episode, out _))
-            || ConfigHasher.NormalizeAudioLanguage(config.PreferredAudioLanguage).Length > 0
-            || !config.PreferAudioStreamWithMostChannels)
+        if (episode.IsShortcut && !TryReadShortcutDuration(episode, out _))
         {
             return false;
         }
 
         var cacheMode = QueuedEpisode.FingerprintCacheMode(mode);
         var (start, end) = episode.GetFingerprintRange(cacheMode);
+        var defaultSelection = ConfigHasher.NormalizeAudioLanguage(config.PreferredAudioLanguage).Length == 0
+            && config.PreferAudioStreamWithMostChannels;
+        const string cacheVariant = "selection-policy-context";
+        var legacyHash = defaultSelection ? ConfigHasher.LegacyChromaprintCacheWithoutLanguage(config, cacheMode) : null;
 
         if (TryRead(
                 episode.EpisodeId,
@@ -194,8 +204,9 @@ public sealed partial class DetectionCacheService(ILogger<DetectionCacheService>
                 end,
                 config,
                 out uint[] cached,
-                ConfigHasher.DefaultAudioStreamCacheVariant,
-                ConfigHasher.LegacyChromaprintCacheWithoutLanguage(config, cacheMode))
+                cacheVariant,
+                legacyHash,
+                acceptMatchingStreamSelectionPolicy: true)
             && cached.Length > 0)
         {
             fingerprint = cached;
@@ -211,8 +222,9 @@ public sealed partial class DetectionCacheService(ILogger<DetectionCacheService>
                 end,
                 config,
                 out cached,
-                ConfigHasher.DefaultAudioStreamCacheVariant,
-                ConfigHasher.LegacyChromaprintCacheWithoutLanguage(config, mode))
+                cacheVariant,
+                defaultSelection ? ConfigHasher.LegacyChromaprintCacheWithoutLanguage(config, mode) : null,
+                acceptMatchingStreamSelectionPolicy: true)
             && cached.Length > 0)
         {
             fingerprint = cached;
