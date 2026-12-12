@@ -13,4 +13,11 @@ namespace IntroSkipper.Data;
 /// Null for records written before the column existed, imported from the legacy database or
 /// re-armed by a segment restore. Empty when a re-check request found it null.
 /// </param>
-public readonly record struct AnalysisRecord(string ConfigHash, long? FileVersion, string? KeepHash);
+/// <param name="ShortcutPath">Resolved shortcut target at analysis time; null for regular media or legacy records.</param>
+/// <param name="Duration">Resolved shortcut duration at analysis time; null when it was not probed.</param>
+public readonly record struct AnalysisRecord(
+    string ConfigHash,
+    long? FileVersion,
+    string? KeepHash = null,
+    string? ShortcutPath = null,
+    double? Duration = null);

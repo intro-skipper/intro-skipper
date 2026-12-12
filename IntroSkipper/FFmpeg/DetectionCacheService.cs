@@ -42,6 +42,7 @@ public sealed partial class DetectionCacheService(ILogger<DetectionCacheService>
     /// <param name="result">When this method returns, contains the cached result array, or an empty array if the cache was missed. This parameter is treated as uninitialized.</param>
     /// <param name="cacheVariant">Optional effective stream identity for stream-sensitive cache entries.</param>
     /// <param name="legacyConfigHash">Pre-stream-selection hash to accept as well, when the caller knows the row's stream is still the effective one.</param>
+    /// <param name="acceptMatchingStreamSelectionPolicy">Whether to accept a stream-scoped row whose stored selection policy matches, when its effective stream cannot be resolved without probing.</param>
     /// <returns><see langword="true"/> if a valid cache entry was found; otherwise, <see langword="false"/>.</returns>
     public bool TryRead<T>(
         Guid itemId,
@@ -52,7 +53,8 @@ public sealed partial class DetectionCacheService(ILogger<DetectionCacheService>
         PluginConfiguration config,
         out T[] result,
         string? cacheVariant = null,
-        string? legacyConfigHash = null)
+        string? legacyConfigHash = null,
+        bool acceptMatchingStreamSelectionPolicy = false)
     {
         result = [];
 
@@ -69,18 +71,25 @@ public sealed partial class DetectionCacheService(ILogger<DetectionCacheService>
             }
 
             var expectedHash = ConfigHasher.DetectionCache(config, type, mode, cacheVariant);
-            var hashMatches = string.IsNullOrEmpty(entry.ConfigHash)
-                || string.Equals(entry.ConfigHash, expectedHash, StringComparison.Ordinal)
+            var hashMatches = string.Equals(entry.ConfigHash, expectedHash, StringComparison.Ordinal)
                 || string.Equals(entry.ConfigHash, legacyConfigHash, StringComparison.Ordinal);
+            if (!acceptMatchingStreamSelectionPolicy)
+            {
+                hashMatches |= string.IsNullOrEmpty(entry.ConfigHash);
+            }
 
-            // Chromaprint rows contain raw fingerprint points.  Older releases also put
+            // Chromaprint rows contain raw fingerprint points. Older releases also put
             // processing settings in their hash, so a changed comparison setting must not
-            // discard an otherwise valid fingerprint. Stream-scoped rows are accepted only
-            // when their effective stream matches; unscoped rows must match the explicitly
-            // recognized legacy hash supplied by the fingerprint caller.
+            // discard an otherwise valid fingerprint. Ordinary reads validate the effective
+            // stream; comparison-context reads may instead validate the stored selection policy.
+            // Unscoped rows require the explicitly recognized legacy hash.
             if (!hashMatches && type == CacheEntryType.Chromaprint)
             {
                 hashMatches = ConfigHasher.IsStreamScopedDetectionCacheHashFor(entry.ConfigHash, cacheVariant);
+                if (!hashMatches && acceptMatchingStreamSelectionPolicy)
+                {
+                    hashMatches = ConfigHasher.IsStreamScopedDetectionCacheHashForSelectionPolicy(entry.ConfigHash, config);
+                }
             }
 
             if (!hashMatches)
@@ -147,11 +156,196 @@ public sealed partial class DetectionCacheService(ILogger<DetectionCacheService>
     /// <returns><see langword="true"/> if a fingerprint cache entry exists; otherwise, <see langword="false"/>.</returns>
     public bool HasCachedFingerprint(QueuedEpisode episode, AnalysisMode mode)
     {
+        // A shortcut fingerprint is only reusable when the duration cache proves that the
+        // current resolved-target identity has been seen. This prevents a comparison-pending
+        // target from reusing a Chromaprint row produced for an older resolved target.
+        if (episode.IsShortcut && !TryReadShortcutDuration(episode, out _))
+        {
+            return false;
+        }
+
         var cacheMode = QueuedEpisode.FingerprintCacheMode(mode);
         var (start, end) = episode.GetFingerprintRange(cacheMode);
 
         return HasReadableFingerprintRow(episode.EpisodeId, cacheMode, start, end)
             || (cacheMode != mode && HasReadableFingerprintRow(episode.EpisodeId, mode, start, end));
+    }
+
+    /// <summary>
+    /// Reads a cached fingerprint for comparison context without probing the media. Rows written
+    /// with stream-selection metadata are reusable when that policy still matches; older rows
+    /// without the metadata are accepted only for FFmpeg's default most-channels selection.
+    /// </summary>
+    /// <param name="episode">The unselected comparison episode.</param>
+    /// <param name="mode">The analysis mode.</param>
+    /// <param name="fingerprint">The cached fingerprint when its range and stream variant are usable.</param>
+    /// <returns><see langword="true"/> when a usable cached fingerprint was read.</returns>
+    public bool TryReadCachedFingerprint(QueuedEpisode episode, AnalysisMode mode, out uint[] fingerprint)
+    {
+        fingerprint = [];
+        var config = Plugin.Instance?.Configuration ?? new PluginConfiguration();
+        if (episode.IsShortcut && !TryReadShortcutDuration(episode, out _))
+        {
+            return false;
+        }
+
+        var cacheMode = QueuedEpisode.FingerprintCacheMode(mode);
+        var (start, end) = episode.GetFingerprintRange(cacheMode);
+        var defaultSelection = ConfigHasher.NormalizeAudioLanguage(config.PreferredAudioLanguage).Length == 0
+            && config.PreferAudioStreamWithMostChannels;
+        const string cacheVariant = "selection-policy-context";
+        var legacyHash = defaultSelection ? ConfigHasher.LegacyChromaprintCacheWithoutLanguage(config, cacheMode) : null;
+
+        if (TryRead(
+                episode.EpisodeId,
+                cacheMode,
+                CacheEntryType.Chromaprint,
+                start,
+                end,
+                config,
+                out uint[] cached,
+                cacheVariant,
+                legacyHash,
+                acceptMatchingStreamSelectionPolicy: true)
+            && cached.Length > 0)
+        {
+            fingerprint = cached;
+            return true;
+        }
+
+        if (cacheMode != mode
+            && TryRead(
+                episode.EpisodeId,
+                mode,
+                CacheEntryType.Chromaprint,
+                start,
+                end,
+                config,
+                out cached,
+                cacheVariant,
+                defaultSelection ? ConfigHasher.LegacyChromaprintCacheWithoutLanguage(config, mode) : null,
+                acceptMatchingStreamSelectionPolicy: true)
+            && cached.Length > 0)
+        {
+            fingerprint = cached;
+            return true;
+        }
+
+        return false;
+    }
+
+    /// <summary>
+    /// Applies the range used by an existing credits fingerprint row. This lets a shortcut
+    /// comparison context reuse a row whose end was shortened by an earlier audio-duration
+    /// probe, without probing the remote target again.
+    /// </summary>
+    /// <param name="episode">The queued episode whose credits range should be hydrated.</param>
+    /// <param name="start">The cached fingerprint start, when present.</param>
+    /// <param name="end">The cached fingerprint end, when present.</param>
+    /// <returns><see langword="true"/> when a cached credits range was found.</returns>
+    public bool TryReadCachedCreditsRange(QueuedEpisode episode, out double start, out double end)
+    {
+        start = 0;
+        end = 0;
+        try
+        {
+            foreach (var entry in _cacheDatabase.FindEntries(episode.EpisodeId, AnalysisMode.Credits, CacheEntryType.Chromaprint))
+            {
+                if (entry.End > entry.Start)
+                {
+                    start = entry.Start;
+                    end = entry.End;
+                    return true;
+                }
+            }
+        }
+        catch (DbException ex)
+        {
+            LogDetectionCacheReadError(_logger, ex, episode.EpisodeId, AnalysisMode.Credits, CacheEntryType.Chromaprint);
+        }
+
+        return false;
+    }
+
+    /// <summary>
+    /// Reads a previously successful shortcut duration probe for the episode's current
+    /// resolved target and file identity.
+    /// </summary>
+    /// <param name="episode">The shortcut episode.</param>
+    /// <param name="duration">The cached duration, when present and positive.</param>
+    /// <returns><see langword="true"/> when a cached duration was found.</returns>
+    public bool TryReadShortcutDuration(QueuedEpisode episode, out double duration)
+    {
+        duration = 0;
+        if (!episode.IsShortcut || episode.FileVersion is not { } fileVersion)
+        {
+            return false;
+        }
+
+        if (!TryRead(
+                episode.EpisodeId,
+                AnalysisMode.Introduction,
+                CacheEntryType.ShortcutDuration,
+                fileVersion,
+                0,
+                Plugin.Instance?.Configuration ?? new PluginConfiguration(),
+                out double[] values)
+            || values.Length != 1
+            || values[0] <= 0)
+        {
+            return false;
+        }
+
+        duration = values[0];
+        return true;
+    }
+
+    /// <summary>
+    /// Checks whether a shortcut has a cached duration for an older resolved-target identity.
+    /// </summary>
+    /// <param name="episode">The shortcut episode.</param>
+    /// <returns><see langword="true"/> when an older shortcut identity is cached.</returns>
+    public bool HasShortcutDurationForDifferentIdentity(QueuedEpisode episode)
+    {
+        if (!episode.IsShortcut || episode.FileVersion is not { } fileVersion)
+        {
+            return false;
+        }
+
+        try
+        {
+            return _cacheDatabase
+                .FindEntries(episode.EpisodeId, AnalysisMode.Introduction, CacheEntryType.ShortcutDuration)
+                .Any(entry => entry.Start != fileVersion);
+        }
+        catch (DbException ex)
+        {
+            LogDetectionCacheReadError(_logger, ex, episode.EpisodeId, AnalysisMode.Introduction, CacheEntryType.ShortcutDuration);
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// Stores a successful shortcut duration probe. The cache key is the resolved target's
+    /// stable file identity, so a target or modification change naturally misses it.
+    /// </summary>
+    /// <param name="episode">The shortcut episode.</param>
+    /// <param name="duration">The positive duration in seconds.</param>
+    public void WriteShortcutDuration(QueuedEpisode episode, double duration)
+    {
+        if (!episode.IsShortcut || episode.FileVersion is not { } fileVersion || duration <= 0)
+        {
+            return;
+        }
+
+        Write(
+            episode.EpisodeId,
+            AnalysisMode.Introduction,
+            CacheEntryType.ShortcutDuration,
+            fileVersion,
+            0,
+            Plugin.Instance?.Configuration ?? new PluginConfiguration(),
+            [duration]);
     }
 
     private bool HasReadableFingerprintRow(Guid itemId, AnalysisMode rowMode, double start, double end)

@@ -32,9 +32,14 @@ namespace IntroSkipper.Migrations
                     b.Property<long?>("FileVersion")
                         .HasColumnType("INTEGER");
 
-                    b.Property<string>("KeepHash")
+                    b.Property<string>("ShortcutPath")
                         .HasColumnType("TEXT");
 
+                    b.Property<double?>("Duration")
+                        .HasColumnType("REAL");
+
+                    b.Property<string>("KeepHash")
+                        .HasColumnType("TEXT");
                     b.HasKey("ItemId", "Type");
 
                     b.ToTable("AnalyzedItems", (string)null);

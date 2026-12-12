@@ -96,7 +96,7 @@ internal sealed partial class CreditsPass(
         var chapter = useChapter ? new ChapterAnalyzer(_loggerFactory.CreateLogger<ChapterAnalyzer>(), _ffmpegService, _database, _config) : null;
         var detectKeyframeCredits = useBlackFrame ? CreateKeyframeDetector() : null;
         var timeAdjustmentHelper = new TimeAdjustmentHelper(_logger, _config, Mode, _ffmpegService);
-        var pendingItems = items.Where(e => e.NeedsAnalysis(Mode)).ToList();
+        var pendingItems = items.Where(e => e.IsAnalysisTarget && e.NeedsAnalysis(Mode)).ToList();
 
         // Found the first time a step needs them, inside that step's error handling, then reused.
         Dictionary<Guid, ChapterCredits> chapterCredits = [];
@@ -155,6 +155,7 @@ internal sealed partial class CreditsPass(
         Dictionary<Guid, Segment> chromaprintCandidates = [];
         HashSet<Guid> fingerprintFailures = [];
         HashSet<Guid> previewBoundaryChanges = [];
+        HashSet<Guid> comparisonIncomplete = [];
         if (useChromaprint && pendingItems.Any(e => !chapterHandled.Contains(e.EpisodeId)))
         {
             try
@@ -172,6 +173,7 @@ internal sealed partial class CreditsPass(
                 chromaprintCandidates = chromaprintResult.Candidates;
                 fingerprintFailures = chromaprintResult.FingerprintFailures;
                 previewBoundaryChanges = chromaprintResult.PreviewBoundaryChanges;
+                comparisonIncomplete = chromaprintResult.ComparisonIncomplete;
             }
             catch (Exception ex) when (ex is not OperationCanceledException)
             {
@@ -188,7 +190,7 @@ internal sealed partial class CreditsPass(
             }
         }
 
-        foreach (var episode in items)
+        foreach (var episode in items.Where(e => e.IsAnalysisTarget))
         {
             cancellationToken.ThrowIfCancellationRequested();
 
@@ -281,6 +283,17 @@ internal sealed partial class CreditsPass(
                     }
                 }
 
+                if (candidates.Count == 0
+                    && comparisonIncomplete.Contains(episode.EpisodeId)
+                    && !analyzerFailed)
+                {
+                    // A later shortcut batch may supply the missing comparison fingerprint.
+                    // Do not persist this temporary lack of context as a durable NoSegments result.
+                    episode.SetComparisonPending(Mode, true);
+                    episode.SetAnalyzed(Mode, EpisodeState.NotAnalyzed);
+                    continue;
+                }
+
                 // After the keyframe scan, so a scan that keeps the standing credits costs no probe.
                 if (hasChromaprintCandidate)
                 {
@@ -294,6 +307,7 @@ internal sealed partial class CreditsPass(
                     CreditsCandidateCombiner.Combine(candidates, windowEnd, minimumDuration, windowEndReach),
                     timeAdjustmentHelper,
                     analyzerFailed,
+                    comparisonIncomplete.Contains(episode.EpisodeId),
                     cancellationToken).ConfigureAwait(false);
                 episode.SetAnalyzed(Mode, state);
             }
@@ -314,6 +328,7 @@ internal sealed partial class CreditsPass(
         IReadOnlyList<AttributedSegment> candidates,
         TimeAdjustmentHelper timeAdjustmentHelper,
         bool analyzerFailed,
+        bool comparisonIncomplete,
         CancellationToken cancellationToken)
     {
         var adjusted = new List<AttributedSegment>();
@@ -335,6 +350,14 @@ internal sealed partial class CreditsPass(
             if (analyzerFailed)
             {
                 return EpisodeState.AnalysisFailed;
+            }
+
+            if (comparisonIncomplete)
+            {
+                // Adjustment can invalidate a raw chapter candidate. Keep the old credits
+                // and leave this target open while a later shortcut batch supplies context.
+                episode.SetComparisonPending(Mode, true);
+                return EpisodeState.NotAnalyzed;
             }
 
             LogNoCreditsFound(episode.Name);
