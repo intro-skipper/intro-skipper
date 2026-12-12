@@ -336,7 +336,7 @@ public partial class BaseItemAnalyzerTask(
         // deletions' projections. Every mode of the episode then reopens in memory too,
         // or a mode whose record matched would keep its settled state after its segments
         // were deleted and be recorded again with nothing behind it.
-        var changedEpisodes = episodes.Where(episode => episode.FileChanged).ToArray();
+        var changedEpisodes = episodes.Where(episode => episode.FileChanged && episode.IsAnalysisTarget).ToArray();
         var changedFiles = changedEpisodes.Select(episode => episode.EpisodeId).ToArray();
         if (changedFiles.Length > 0)
         {
