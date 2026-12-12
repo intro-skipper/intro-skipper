@@ -163,6 +163,66 @@ public sealed partial class DetectionCacheService(ILogger<DetectionCacheService>
     }
 
     /// <summary>
+    /// Reads a cached fingerprint for comparison context without probing the media. This path
+    /// accepts only rows whose stream is known to be FFmpeg's default most-channels selection.
+    /// A preferred language or a policy that needs stream resolution requires a live probe
+    /// before its cache variant can be trusted.
+    /// </summary>
+    /// <param name="episode">The unselected comparison episode.</param>
+    /// <param name="mode">The analysis mode.</param>
+    /// <param name="fingerprint">The cached fingerprint when its range and stream variant are usable.</param>
+    /// <returns><see langword="true"/> when a usable cached fingerprint was read.</returns>
+    public bool TryReadCachedFingerprint(QueuedEpisode episode, AnalysisMode mode, out uint[] fingerprint)
+    {
+        fingerprint = [];
+        var config = Plugin.Instance?.Configuration ?? new PluginConfiguration();
+        if ((episode.IsShortcut && !TryReadShortcutDuration(episode, out _))
+            || ConfigHasher.NormalizeAudioLanguage(config.PreferredAudioLanguage).Length > 0
+            || !config.PreferAudioStreamWithMostChannels)
+        {
+            return false;
+        }
+
+        var cacheMode = QueuedEpisode.FingerprintCacheMode(mode);
+        var (start, end) = episode.GetFingerprintRange(cacheMode);
+
+        if (TryRead(
+                episode.EpisodeId,
+                cacheMode,
+                CacheEntryType.Chromaprint,
+                start,
+                end,
+                config,
+                out uint[] cached,
+                ConfigHasher.DefaultAudioStreamCacheVariant,
+                ConfigHasher.LegacyChromaprintCacheWithoutLanguage(config, cacheMode))
+            && cached.Length > 0)
+        {
+            fingerprint = cached;
+            return true;
+        }
+
+        if (cacheMode != mode
+            && TryRead(
+                episode.EpisodeId,
+                mode,
+                CacheEntryType.Chromaprint,
+                start,
+                end,
+                config,
+                out cached,
+                ConfigHasher.DefaultAudioStreamCacheVariant,
+                ConfigHasher.LegacyChromaprintCacheWithoutLanguage(config, mode))
+            && cached.Length > 0)
+        {
+            fingerprint = cached;
+            return true;
+        }
+
+        return false;
+    }
+
+    /// <summary>
     /// Applies the range used by an existing credits fingerprint row. This lets a shortcut
     /// comparison context reuse a row whose end was shortened by an earlier audio-duration
     /// probe, without probing the remote target again.

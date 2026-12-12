@@ -561,7 +561,8 @@ public sealed class TestCreditsPass
 
         Assert.NotEmpty(await database.GetSegmentsAsync(target.EpisodeId));
         Assert.Empty(await database.GetSegmentsAsync(comparisonEpisode.EpisodeId));
-        Assert.Equal(0, ffmpeg.KeyframeScanCalls);
+        // Story follows the chapter candidate, so only the selected target needs a keyframe scan.
+        Assert.Equal(1, ffmpeg.KeyframeScanCalls);
     }
 
     [Fact]

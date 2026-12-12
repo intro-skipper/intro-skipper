@@ -307,6 +307,7 @@ internal sealed partial class CreditsPass(
                     CreditsCandidateCombiner.Combine(candidates, windowEnd, minimumDuration, windowEndReach),
                     timeAdjustmentHelper,
                     analyzerFailed,
+                    comparisonIncomplete.Contains(episode.EpisodeId),
                     cancellationToken).ConfigureAwait(false);
                 episode.SetAnalyzed(Mode, state);
             }
@@ -327,6 +328,7 @@ internal sealed partial class CreditsPass(
         IReadOnlyList<AttributedSegment> candidates,
         TimeAdjustmentHelper timeAdjustmentHelper,
         bool analyzerFailed,
+        bool comparisonIncomplete,
         CancellationToken cancellationToken)
     {
         var adjusted = new List<AttributedSegment>();
@@ -348,6 +350,14 @@ internal sealed partial class CreditsPass(
             if (analyzerFailed)
             {
                 return EpisodeState.AnalysisFailed;
+            }
+
+            if (comparisonIncomplete)
+            {
+                // Adjustment can invalidate a raw chapter candidate. Keep the old credits
+                // and leave this target open while a later shortcut batch supplies context.
+                episode.SetComparisonPending(Mode, true);
+                return EpisodeState.NotAnalyzed;
             }
 
             LogNoCreditsFound(episode.Name);

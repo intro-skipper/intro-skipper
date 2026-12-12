@@ -226,15 +226,32 @@ internal sealed partial class ChromaprintAnalyzer(
         // Episodes that need analysis (not yet analyzed or not user-provided) plus already-analyzed
         // episodes that still have a fingerprint cache and can be re-analyzed.
         var targets = analysisQueue.Where(e => e.IsAnalysisTarget && e.NeedsAnalysis(mode)).ToList();
-        var episodeAnalysisQueue = analysisQueue.Where(e =>
-            (e.IsAnalysisTarget && e.NeedsAnalysis(mode)) ||
-            (!e.IsAnalysisTarget && !e.FileChanged && _cacheService.HasCachedFingerprint(e, mode)) ||
-            (e.IsAnalysisTarget && e.GetAnalyzed(mode) == EpisodeState.Analyzed && _cacheService.HasCachedFingerprint(e, mode))).ToList();
-
         if (targets.Count == 0)
         {
             return new ChromaprintCandidates(seasonIntros, fingerprintFailures, previewBoundaryChanges, comparisonIncomplete);
         }
+
+        Dictionary<Guid, uint[]> cachedContextFingerprints = [];
+        bool TryReadContextFingerprint(QueuedEpisode episode)
+        {
+            if (cachedContextFingerprints.ContainsKey(episode.EpisodeId))
+            {
+                return true;
+            }
+
+            if (!_cacheService.TryReadCachedFingerprint(episode, mode, out var fingerprint))
+            {
+                return false;
+            }
+
+            cachedContextFingerprints.Add(episode.EpisodeId, fingerprint);
+            return true;
+        }
+
+        var episodeAnalysisQueue = analysisQueue.Where(e =>
+            (e.IsAnalysisTarget && e.NeedsAnalysis(mode)) ||
+            (!e.IsAnalysisTarget && !e.FileChanged && TryReadContextFingerprint(e)) ||
+            (e.IsAnalysisTarget && e.GetAnalyzed(mode) == EpisodeState.Analyzed && _cacheService.HasCachedFingerprint(e, mode))).ToList();
 
         var regularPass = analysisQueue.All(episode => episode.IsAnalysisTarget);
         if (episodeAnalysisQueue.Count == 1)
@@ -258,7 +275,7 @@ internal sealed partial class ChromaprintAnalyzer(
             && open.Any(candidate => Math.Abs(episode.EpisodeNumber - candidate.EpisodeNumber) <= 1)
             && (regularPass
                 || (episode.IsAnalysisTarget && episode.NeedsAnalysis(mode))
-                || (!episode.FileChanged && _cacheService.HasCachedFingerprint(episode, mode)))));
+                || (!episode.IsAnalysisTarget && !episode.FileChanged && TryReadContextFingerprint(episode)))));
 
         _analysisMode = mode;
 
@@ -272,7 +289,9 @@ internal sealed partial class ChromaprintAnalyzer(
             try
             {
                 cancellationToken.ThrowIfCancellationRequested();
-                fingerprintCache[episode.EpisodeId] = await _ffmpegService.FingerprintAsync(episode, mode, cancellationToken).ConfigureAwait(false);
+                fingerprintCache[episode.EpisodeId] = cachedContextFingerprints.TryGetValue(episode.EpisodeId, out var cachedFingerprint)
+                    ? cachedFingerprint
+                    : await _ffmpegService.FingerprintAsync(episode, mode, cancellationToken).ConfigureAwait(false);
             }
             catch (FingerprintException ex)
             {

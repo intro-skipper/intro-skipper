@@ -329,19 +329,34 @@ public partial class BaseItemAnalyzerTask(
         var previewFromCreditsEnd = ShouldCreateCreditsDerivedPreview(first, Config);
         var seasonStates = await _database.GetSettleReanalysisStatesAsync(first.SeasonId, cancellationToken).ConfigureAwait(false);
 
-        // A replaced file makes the old automatic segments and fingerprints wrong for every
-        // mode, not only the ones this run covers. The fingerprints go first: the records
-        // are the only evidence the file changed, so if the reset does not commit the
-        // mismatch persists and the next run retries both. The reset journals its
-        // deletions' projections. Every mode of the episode then reopens in memory too,
-        // or a mode whose record matched would keep its settled state after its segments
-        // were deleted and be recorded again with nothing behind it.
+        // mode, not only the ones this run covers. Only selected targets are reset in this pass.
+        // Clear their fingerprints first, but keep a changed shortcut's old path as durable
+        // evidence until a duration probe of the replacement succeeds.
         var changedEpisodes = episodes.Where(episode => episode.FileChanged && episode.IsAnalysisTarget).ToArray();
         var changedFiles = changedEpisodes.Select(episode => episode.EpisodeId).ToArray();
         if (changedFiles.Length > 0)
         {
             await _cacheDatabase.DeleteForItemsAsync(changedFiles, cancellationToken).ConfigureAwait(false);
-            await _database.ResetItemsForReanalysisAsync(changedFiles, AllModes, cancellationToken: cancellationToken).ConfigureAwait(false);
+            var changedShortcutIds = changedEpisodes.Where(episode => episode.IsShortcut).Select(episode => episode.EpisodeId).ToArray();
+            var changedRegularIds = changedEpisodes.Where(episode => !episode.IsShortcut).Select(episode => episode.EpisodeId).ToArray();
+            if (changedRegularIds.Length > 0)
+            {
+                await _database.ResetItemsForReanalysisAsync(changedRegularIds, AllModes, cancellationToken: cancellationToken).ConfigureAwait(false);
+            }
+
+            if (changedShortcutIds.Length > 0)
+            {
+                // Clear results immediately, but retain the old shortcut path as evidence until
+                // a duration probe of its replacement succeeds.
+                await _database.ResetItemsForReanalysisAsync(
+                    changedShortcutIds,
+                    AllModes,
+                    preserveSubtitleModes: null,
+                    preserveAutomaticModes: [],
+                    cancellationToken: cancellationToken,
+                    preserveAnalysisRecords: true).ConfigureAwait(false);
+            }
+
             foreach (var episode in changedEpisodes)
             {
                 foreach (var mode in modes)
@@ -354,13 +369,32 @@ public partial class BaseItemAnalyzerTask(
             }
         }
 
+        IReadOnlySet<Guid> shortcutDurationProbeFailures = new HashSet<Guid>();
         if (analysisTargets.Any(episode => episode.IsShortcut))
         {
-            await PrepareShortcutDurationsAsync(
+            shortcutDurationProbeFailures = await PrepareShortcutDurationsAsync(
                 analysisTargets,
                 analysisTargets.Where(episode => episode.FileChanged).Select(episode => episode.EpisodeId).ToHashSet(),
                 cancellationToken).ConfigureAwait(false);
             analysisTargets = episodes.Where(episode => episode.IsAnalysisTarget).ToArray();
+        }
+
+        var shortcutsWithProbedDuration = changedEpisodes
+            .Where(episode => episode.IsShortcut
+                && episode.IsAnalysisTarget
+                && !shortcutDurationProbeFailures.Contains(episode.EpisodeId))
+            .Select(episode => episode.EpisodeId)
+            .ToArray();
+        if (shortcutsWithProbedDuration.Length > 0)
+        {
+            // The probe succeeded: retire the old identity records now that the new duration
+            // cache contains the replacement's duration. Automatic rows were cleared above.
+            await _database.ResetItemsForReanalysisAsync(
+                shortcutsWithProbedDuration,
+                AllModes,
+                preserveSubtitleModes: null,
+                preserveAutomaticModes: AllModes,
+                cancellationToken: cancellationToken).ConfigureAwait(false);
         }
 
         // Run settled-season reanalysis from scratch after no new episodes have been added
@@ -849,11 +883,12 @@ public partial class BaseItemAnalyzerTask(
             60 * analysisLengthLimit);
     }
 
-    private async Task PrepareShortcutDurationsAsync(
+    private async Task<IReadOnlySet<Guid>> PrepareShortcutDurationsAsync(
         IReadOnlyList<QueuedEpisode> targets,
         IReadOnlySet<Guid> forceProbeIds,
         CancellationToken cancellationToken)
     {
+        HashSet<Guid> probeFailures = [];
         var snapshot = await _database.GetSeasonQueueSnapshotAsync(
             targets[0].SeasonId,
             [.. targets.Select(target => target.EpisodeId)],
@@ -868,7 +903,10 @@ public partial class BaseItemAnalyzerTask(
                 duration = cachedDuration;
             }
 
-            duration ??= CachedShortcutDuration(snapshot, candidate);
+            if (!forceProbeIds.Contains(candidate.EpisodeId))
+            {
+                duration ??= CachedShortcutDuration(snapshot, candidate);
+            }
             if (duration is null
                 && !forceProbeIds.Contains(candidate.EpisodeId)
                 && !HasPreviousShortcutIdentity(snapshot, candidate)
@@ -884,6 +922,7 @@ public partial class BaseItemAnalyzerTask(
                 candidate.IsAnalysisTarget = false;
                 candidate.SetAnalyzed(AnalysisMode.Introduction, EpisodeState.AnalysisFailed);
                 candidate.SetAnalyzed(AnalysisMode.Recap, EpisodeState.AnalysisFailed);
+                probeFailures.Add(candidate.EpisodeId);
                 continue;
             }
 
@@ -891,6 +930,8 @@ public partial class BaseItemAnalyzerTask(
             RecalculateFingerprintWindows(candidate, Config);
             _cacheService.WriteShortcutDuration(candidate, duration.Value);
         }
+
+        return probeFailures;
     }
 
     private static double? CachedShortcutDuration(SeasonQueueSnapshot snapshot, QueuedEpisode candidate)
@@ -1017,7 +1058,9 @@ public partial class BaseItemAnalyzerTask(
         // Episodes where only what subtitle detection reads changed rerun the subtitle analyzer
         // alone; the ones it hands back join the full chain below.
         var subtitleOnlyItems = items
-            .Where(item => item.GetAnalyzed(mode) == EpisodeState.NotAnalyzed && item.NeedsSubtitleOnlyReanalysis(mode))
+            .Where(item => item.IsAnalysisTarget
+                && item.GetAnalyzed(mode) == EpisodeState.NotAnalyzed
+                && item.NeedsSubtitleOnlyReanalysis(mode))
             .ToArray();
         if (subtitleOnlyItems.Length > 0)
         {
@@ -1070,7 +1113,8 @@ public partial class BaseItemAnalyzerTask(
 
             await _database.CleanStaleAutomaticSegmentsAsync(
                 cleanableItemsSnapshot
-                    .Where(item => item.GetAnalyzed(mode) != EpisodeState.AnalysisFailed)
+                    .Where(item => item.GetAnalyzed(mode) != EpisodeState.AnalysisFailed
+                        && !item.IsComparisonPending(mode))
                     .Select(item => item.EpisodeId),
                 mode,
                 configHash,
@@ -1084,6 +1128,7 @@ public partial class BaseItemAnalyzerTask(
                 action,
                 ffmpegValid,
                 isMovie,
+                configHash,
                 cancellationToken,
                 mode == AnalysisMode.Recap ? [.. subtitleOnlyItems.Where(item => item.NeedsSubtitleOnlyReanalysis(mode))] : null,
                 useLocalConsensus).ConfigureAwait(false);
@@ -1170,7 +1215,7 @@ public partial class BaseItemAnalyzerTask(
             && (action == AnalyzerAction.Chromaprint
                 || (action == AnalyzerAction.Default && Config.PreferChromaprint));
         var subtitleCandidates = new List<QueuedEpisode>(items.Count);
-        foreach (var episode in items)
+        foreach (var episode in items.Where(item => item.IsAnalysisTarget))
         {
             cancellationToken.ThrowIfCancellationRequested();
             var rows = (await _database.GetSegmentsAsync(episode.EpisodeId, cancellationToken: cancellationToken).ConfigureAwait(false))
@@ -1291,6 +1336,7 @@ public partial class BaseItemAnalyzerTask(
         AnalyzerAction action,
         bool ffmpegValid,
         bool isMovie,
+        string configHash,
         CancellationToken cancellationToken,
         IReadOnlyList<QueuedEpisode>? chromaprintReferences = null,
         bool useLocalConsensus = false)
@@ -1300,8 +1346,9 @@ public partial class BaseItemAnalyzerTask(
         // Chromaprint needs a season to compare (no movies) and a compatible ffmpeg. The
         // cleanup after the chain covers only the episodes this pass analyzes, so an episode
         // an earlier pass settled keeps the rows a rejected match left standing.
-        var subtitleEpisodes = items.Where(item => item.NeedsAnalysis(mode) && Config.ActiveSubtitlePattern(item, mode) is not null).ToArray();
-        var configHash = items[0].AnalysisConfigHash;
+        var subtitleEpisodes = items.Where(item => item.IsAnalysisTarget
+            && item.NeedsAnalysis(mode)
+            && Config.ActiveSubtitlePattern(item, mode) is not null).ToArray();
         var subtitle = subtitleEpisodes.Length > 0
             ? new SubtitleAnalyzer(_loggerFactory.CreateLogger<SubtitleAnalyzer>(), _ffmpegService, _database, Config)
             : null;

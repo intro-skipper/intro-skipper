@@ -201,16 +201,18 @@ public sealed partial class IntroSkipperDatabase
             modes,
             preserveSubtitleModes,
             preserveAutomaticModes: [],
-            cancellationToken: cancellationToken);
+            cancellationToken: cancellationToken,
+            preserveAnalysisRecords: false);
 
     /// <summary>
     /// Resets analysis records and automatic rows, optionally retaining selected automatic
-    /// rows as fallbacks while a mode is reanalyzed.
+    /// rows as fallbacks or retaining records as identity evidence while a mode is reanalyzed.
     /// </summary>
     /// <param name="itemIds">Item IDs to reset.</param>
     /// <param name="modes">Analysis modes to reset.</param>
     /// <param name="preserveSubtitleModes">Modes whose subtitle rows stay until the subtitle pass completes.</param>
     /// <param name="preserveAutomaticModes">Modes whose automatic rows stay as fallbacks until their analyzer succeeds.</param>
+    /// <param name="preserveAnalysisRecords">Whether to keep analysis records as identity evidence while removing automatic rows.</param>
     /// <param name="cancellationToken">Cancellation token.</param>
     /// <returns>A <see cref="Task"/> representing the asynchronous operation.</returns>
     internal async Task ResetItemsForReanalysisAsync(
@@ -218,7 +220,8 @@ public sealed partial class IntroSkipperDatabase
         IReadOnlyCollection<AnalysisMode> modes,
         IReadOnlyCollection<AnalysisMode>? preserveSubtitleModes,
         IReadOnlyCollection<AnalysisMode> preserveAutomaticModes,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        bool preserveAnalysisRecords = false)
     {
         var ids = itemIds.Distinct().ToArray();
         var modeArray = modes.ToArray();
@@ -258,12 +261,15 @@ public sealed partial class IntroSkipperDatabase
             // Journaled with the delete; see docs/segments.md.
             await DeleteSegmentsAndJournalAsync(db, doomedRows, cancellationToken).ConfigureAwait(false);
 
-            // Without their records the items are NotAnalyzed on this pass (or a later
-            // one) instead of being stranded as NoSegments.
-            await db.AnalyzedItems
-                .Where(a => EF.Parameter(ids).Contains(a.ItemId) && modeArray.Contains(a.Type))
-                .ExecuteDeleteAsync(cancellationToken)
-                .ConfigureAwait(false);
+            if (!preserveAnalysisRecords)
+            {
+                // Without their records the items are NotAnalyzed on this pass (or a later
+                // one) instead of being stranded as NoSegments.
+                await db.AnalyzedItems
+                    .Where(a => EF.Parameter(ids).Contains(a.ItemId) && modeArray.Contains(a.Type))
+                    .ExecuteDeleteAsync(cancellationToken)
+                    .ConfigureAwait(false);
+            }
             await db.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
             await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
         }
