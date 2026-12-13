@@ -75,6 +75,10 @@ internal sealed partial class FFmpegService : IFFmpegService
     // cores. On a well-formed stream the thread type never changes the decoded pixels.
     private static readonly string[] HevcKeyframeThreads = ["-thread_type", "slice"];
 
+    // Takes the Dolby Vision metadata (NAL type 62) out of an HEVC stream before the decoder. The
+    // keyframe scan's pixels come from the base layer, so they stay the same.
+    private static readonly string[] WithoutDolbyVisionMetadata = ["-bsf:v", "filter_units=remove_types=62"];
+
     // HEVC decoder errors of the wavefront path, which slice threads use: it trusts each slice
     // header's entry points, and a stream whose slice segments don't match them decodes as black
     // with exit 0. A slice-threaded scan that logs one is decoded again with frame threads
@@ -293,8 +297,30 @@ internal sealed partial class FFmpegService : IFFmpegService
         var hardwareInput = await HardwareDecodeInputAsync(episode, config, cancellationToken).ConfigureAwait(false);
         var codec = stream?.Codec;
         var showinfo = FilterInstance.Draw("showinfo");
-        var (pages, sliceStructureError) = await DecodeAsync(episode, hardwareInput, hardware => RunRawPagePipeAsync(Arguments(hardware))).ConfigureAwait(false);
-        if (sliceStructureError && WithoutSliceThreads(Arguments([])) is { } frameThreaded)
+        var software = Arguments([]);
+        KeyframePage[] pages;
+        bool sliceStructureError;
+        try
+        {
+            (pages, sliceStructureError) = await DecodeAsync(episode, hardwareInput, hardware => RunRawPagePipeAsync(Arguments(hardware))).ConfigureAwait(false);
+        }
+        catch (InvalidDataException ex) when (codec == "hevc")
+        {
+            // ffmpeg leaves the log context out of a message that follows another thread's unfinished
+            // line. The HEVC decoder logs such a line for Dolby Vision metadata it can't parse, and a
+            // showinfo header behind it can't be told from a line the file printed, so it is lost.
+            LogDolbyVisionRetried(_logger, episode.Path, episode.EpisodeId, ex.Message);
+            software = [.. WithoutDolbyVisionMetadata, .. software];
+            ((pages, sliceStructureError), var exitCode) = await RunRawPagePipeAsync(software).ConfigureAwait(false);
+            if (exitCode != 0 && pages.Length == 0)
+            {
+                // The run failed before its first frame, as when ffmpeg has no such filter. Its empty
+                // result must not be cached, so the first run's error stands.
+                throw;
+            }
+        }
+
+        if (sliceStructureError && WithoutSliceThreads(software) is { } frameThreaded)
         {
             LogSliceThreadsRetried(_logger, episode.Path, episode.EpisodeId);
             (pages, _) = (await RunRawPagePipeAsync(frameThreaded).ConfigureAwait(false)).Output;
@@ -1476,6 +1502,9 @@ internal sealed partial class FFmpegService : IFFmpegService
 
     [LoggerMessage(Level = LogLevel.Information, Message = "HEVC slice errors in \"{File}\" (id {Id}), decoding again with frame threads")]
     private static partial void LogSliceThreadsRetried(ILogger logger, string file, Guid id);
+
+    [LoggerMessage(Level = LogLevel.Information, Message = "Keyframe scan of \"{File}\" (id {Id}) failed ({Reason}), decoding again without Dolby Vision metadata")]
+    private static partial void LogDolbyVisionRetried(ILogger logger, string file, Guid id, string reason);
 
     [LoggerMessage(Level = LogLevel.Information, Message = "Hardware decode of \"{File}\" (id {Id}) exited with code {ExitCode}, decoding again in software")]
     private static partial void LogHardwareDecodeFailed(ILogger logger, string file, Guid id, int exitCode);
