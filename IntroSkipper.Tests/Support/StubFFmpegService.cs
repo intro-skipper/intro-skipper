@@ -30,6 +30,7 @@ internal class StubFFmpegService : IFFmpegService
     private int _keyframeScanCalls;
     private int _fingerprintCalls;
     private int _probeCalls;
+    private FFmpegCheckResult _checkResult = FFmpegCheckResult.NotRun;
 
     public Func<bool>? VersionCheck { get; init; }
 
@@ -53,7 +54,7 @@ internal class StubFFmpegService : IFFmpegService
     public Func<QueuedEpisode, TimeRange, int, int, BlackInterval[]>? BlackIntervals { get; init; }
 
     /// <summary>Gets the cut decode; a hook that returns <see langword="null"/> stands for a decode that failed.</summary>
-    public Func<QueuedEpisode, TimeRange, KeyframeVisual[]?>? CutWindows { get; init; }
+    public Func<QueuedEpisode, TimeRange, CutFrame[]?>? CutWindows { get; init; }
 
     public int VersionCheckCalls => Volatile.Read(ref _versionCheckCalls);
 
@@ -69,11 +70,16 @@ internal class StubFFmpegService : IFFmpegService
     /// <summary>Gets the credits window start of the most recent keyframe scan.</summary>
     public double? LastKeyframeScanStart { get; private set; }
 
-    public virtual Task<bool> CheckFFmpegVersionAsync(CancellationToken cancellationToken = default)
+    public virtual async Task<bool> CheckFFmpegVersionAsync(CancellationToken cancellationToken = default)
+        => (await CheckFFmpegVersionWithResultAsync(cancellationToken).ConfigureAwait(false)).Valid;
+
+    public virtual Task<(bool Valid, FFmpegCheckResult Result)> CheckFFmpegVersionWithResultAsync(CancellationToken cancellationToken = default)
     {
         Interlocked.Increment(ref _versionCheckCalls);
         cancellationToken.ThrowIfCancellationRequested();
-        return Task.FromResult(Hook(VersionCheck)());
+        var valid = Hook(VersionCheck)();
+        _checkResult = new FFmpegCheckResult(valid ? "okay" : "chromaprint_not_supported", []);
+        return Task.FromResult((valid, _checkResult));
     }
 
     public virtual Task<uint[]> FingerprintAsync(QueuedEpisode episode, AnalysisMode mode, CancellationToken cancellationToken = default)
@@ -117,7 +123,7 @@ internal class StubFFmpegService : IFFmpegService
     public virtual Task<double[]> DetectKeyFramesAsync(QueuedEpisode episode, TimeRange range, AnalysisMode mode, PluginConfiguration config, CancellationToken cancellationToken = default)
         => Task.FromResult(Hook(KeyFrames)(episode, range, mode));
 
-    public virtual Task<KeyframeVisual[]?> DecodeCutWindowAsync(QueuedEpisode episode, TimeRange window, CancellationToken cancellationToken = default)
+    public virtual Task<CutFrame[]?> DecodeCutWindowAsync(QueuedEpisode episode, TimeRange window, CancellationToken cancellationToken = default)
     {
         _calls.Enqueue(new CutDecode(window.Start, window.End));
         cancellationToken.ThrowIfCancellationRequested();
@@ -143,7 +149,7 @@ internal class StubFFmpegService : IFFmpegService
         return Task.FromResult(Hook(Subtitles)(episode));
     }
 
-    public virtual FFmpegCheckResult GetCheckResult() => FFmpegCheckResult.NotRun;
+    public virtual FFmpegCheckResult GetCheckResult() => _checkResult;
 
     private static T Hook<T>(T? hook)
         where T : Delegate

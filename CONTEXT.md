@@ -27,8 +27,12 @@ One decode of the keyframes from an episode's credits start, reporting black-fra
 _Avoid_: Entropy scan
 
 **Page**:
-One keyframe of the keyframe scan: its black-frame row and its keyframe visual, when it has one. Its time is the black-frame time.
+One keyframe of the keyframe scan: its black-frame evidence and keyframe visuals, measured from the same frame. Its time is that frame's time.
 _Avoid_: Frame, row (for the pair)
+
+**Hardware decode**:
+A scan's video decoded on the graphics hardware the server has configured for playback, with the frames returned to system memory.
+_Avoid_: hwaccel, GPU decode, HW decoding
 
 **Keyframe analyzer**:
 The analyzer over one keyframe scan. It emits black-frame candidates for roll credits and at most one card run; `docs/credits.md` has its rules.
@@ -75,6 +79,14 @@ _Avoid_: stale item, gone item
 **Rebind**:
 Moving an orphan's rows to the one live item with the same file hash, so its segments, tombstones and analysis survive the new id.
 _Avoid_: migrate, relink, remap
+
+**Kept result**:
+An analysis result reused under `KeepExistingAnalysis` although the settings that made it changed. Its record's keep hash is missing or current and its configuration hash is not, and the record keeps that configuration hash.
+_Avoid_: frozen result, unvalidated hash
+
+**Re-check request**:
+The token that Re-check all analysis stores in `PluginMetadata`. On a season's next pass, `QueueVerifier` judges a record whose keep hash carries an older token, or that had no keep hash when the token was stored, by its configuration hash. Nothing consumes the token.
+_Avoid_: validation pass, hash update, one-time update
 
 **Season key**:
 The id a group of items is analyzed and stored under. A movie's key is its own id. An episode's key is its season's id, except for an in-season special, whose key is its host season's id when that season resolves with episodes of its own.

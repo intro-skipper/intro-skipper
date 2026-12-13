@@ -41,6 +41,8 @@ public sealed class TestCreditsPass
     private const int SharedAudioFirstPoint = 1600;
     private const int TitlesFirstPoint = 1300;
     private const int DefaultSharedAudioLastPoint = 3499;
+    private const int ArcEndingLastPoint = 3300;
+    private const int ArcPreviewFirstPoint = 3330;
 
     // The cut decode of the default roll, over the gap from the keyframe before it.
     private static readonly CutDecode RollProbe = new(948, 950);
@@ -139,7 +141,7 @@ public sealed class TestCreditsPass
         using var scope = Scope();
         var (episodes, ffmpeg, database) = CreateSeason(chapters: [Chapter("Main", 0), Chapter("Ending", 900), Chapter("Preview", 950)]);
         await database.ReplaceAutoSegmentsAsync(episodes[0].EpisodeId, AnalysisMode.Credits, [new Segment(episodes[0].EpisodeId, new TimeRange(900, 950))], SegmentSource.Chapter);
-        var config = new PluginConfiguration { IntroStartOffset = startOffset, IntroEndOffset = endOffset };
+        var config = new PluginConfiguration { CreditsStartOffset = startOffset, CreditsEndOffset = endOffset };
 
         await CreatePass(ffmpeg, database, config: config).RunAsync(episodes, AnalyzerAction.Default, ffmpegValid: true, CancellationToken.None);
 
@@ -544,6 +546,80 @@ public sealed class TestCreditsPass
         Assert.Equal(Duration, segment.ToSegment().End);
     }
 
+    // In a season that derives previews, the 9 s after the shared audio are the next-episode
+    // preview, so the credits stop where the audio does.
+    [Fact]
+    public async Task ChromaprintWithinMinimumDurationOfTheEnd_InAPreviewSeason_LeavesThePreviewOut()
+    {
+        using var scope = Scope();
+        var (episodes, ffmpeg, database) = CreateSeason([], sharedAudioLastPoint: 3560); // shared audio to about 991 of 1000
+
+        await new CreditsPass(NullLoggerFactory.Instance, ffmpeg, DatabaseTestHelpers.CreateTempCacheService(), database, new PluginConfiguration(), derivesPreview: true)
+            .RunAsync(episodes, AnalyzerAction.Default, ffmpegValid: true, CancellationToken.None);
+
+        var segment = Assert.Single(await database.GetSegmentsAsync(episodes[0].EpisodeId));
+        Assert.Equal(SegmentSource.Chromaprint, segment.Source);
+        Assert.Equal(PointTime(SharedAudioFirstPoint), segment.ToSegment().Start, 0.5);
+        Assert.InRange(segment.ToSegment().End, 985, Duration - AnimePreviewDeriver.ShortestTailSeconds);
+    }
+
+    // Gintama: episodes 2 and 3, one story arc, close on the same preview music over different
+    // pictures, so their pair matches the ending and the preview as one region to the end of the
+    // file. Every other episode shares only the ending. In a season that derives previews the
+    // neighbours outvote the pair and the credits of 2 and 3 stop where the ending does, about
+    // 41 s before the end; elsewhere the pass keeps the longest match as before.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task PreviewMusicSharedByOneArc_StaysOutOfTheCreditsInAPreviewSeason(bool derivesPreview)
+    {
+        using var scope = Scope();
+        var (episodes, ffmpeg, database) = CreateSeason([], fingerprints: EndingThenArcPreview(ArcEndingLastPoint, 2, 3), episodeCount: 5);
+
+        await new CreditsPass(NullLoggerFactory.Instance, ffmpeg, DatabaseTestHelpers.CreateTempCacheService(), database, new PluginConfiguration(), derivesPreview: derivesPreview)
+            .RunAsync(episodes, AnalyzerAction.Default, ffmpegValid: true, CancellationToken.None);
+
+        foreach (var episode in episodes)
+        {
+            var segment = Assert.Single(await database.GetSegmentsAsync(episode.EpisodeId)).ToSegment();
+            Assert.Equal(PointTime(SharedAudioFirstPoint), segment.Start, 0.5);
+            var sharesThePreview = episode.EpisodeNumber is 2 or 3;
+            Assert.Equal(sharesThePreview && !derivesPreview ? Duration : PointTime(ArcEndingLastPoint), segment.End, 0.5);
+        }
+    }
+
+    // A preview season whose ending runs to the end of every episode: every neighbour's match
+    // reaches the end too, so the vote keeps the credits there.
+    [Fact]
+    public async Task EndingToTheEndOfEveryEpisode_InAPreviewSeason_KeepsTheCreditsToTheEnd()
+    {
+        using var scope = Scope();
+        var (episodes, ffmpeg, database) = CreateSeason([], fingerprints: EndingThenArcPreview(3599), episodeCount: 5);
+
+        await new CreditsPass(NullLoggerFactory.Instance, ffmpeg, DatabaseTestHelpers.CreateTempCacheService(), database, new PluginConfiguration(), derivesPreview: true)
+            .RunAsync(episodes, AnalyzerAction.Default, ffmpegValid: true, CancellationToken.None);
+
+        foreach (var episode in episodes)
+        {
+            Assert.Equal(Duration, Assert.Single(await database.GetSegmentsAsync(episode.EpisodeId)).ToSegment().End);
+        }
+    }
+
+    // Three episodes give each one two partners, under the three votes the cut needs, so even
+    // where the pair sharing the preview is outvoted the credits keep the longest match.
+    [Fact]
+    public async Task PreviewMusicSharedByOneArc_WithTooFewVotes_KeepsTheLongestMatch()
+    {
+        using var scope = Scope();
+        var (episodes, ffmpeg, database) = CreateSeason([], fingerprints: EndingThenArcPreview(ArcEndingLastPoint, 1, 2), episodeCount: 3);
+
+        await new CreditsPass(NullLoggerFactory.Instance, ffmpeg, DatabaseTestHelpers.CreateTempCacheService(), database, new PluginConfiguration(), derivesPreview: true)
+            .RunAsync(episodes, AnalyzerAction.Default, ffmpegValid: true, CancellationToken.None);
+
+        Assert.Equal(Duration, Assert.Single(await database.GetSegmentsAsync(episodes[0].EpisodeId)).ToSegment().End);
+        Assert.Equal(PointTime(ArcEndingLastPoint), Assert.Single(await database.GetSegmentsAsync(episodes[2].EpisodeId)).ToSegment().End, 0.5);
+    }
+
     [Fact]
     public async Task ChapterAction_DoesNotRestrictThePass()
     {
@@ -574,6 +650,76 @@ public sealed class TestCreditsPass
         Assert.Equal(SegmentSource.User, Assert.Single(await database.GetSegmentsAsync(episodes[1].EpisodeId)).Source);
         Assert.Equal(EpisodeState.UserProvided, episodes[1].GetAnalyzed(AnalysisMode.Credits));
         Assert.Equal([RollProbe, BlackBeforeProbe], ffmpeg.Calls);
+    }
+
+    // Found on Frieren season 2. A credits chapter to the end settles episodes 1, 5, 7 and 9, so
+    // their fingerprints are neither extracted nor cached. Episode 6 has no chapters and shares
+    // its ending audio with its neighbours; the finale, episode 10, has story after its credits
+    // chapter, so it stays open too, and shares nothing. Two episodes are open, so each brings in
+    // its numbered neighbours: compared only with the finale, episode 6 would get no credits.
+    // Episode 1 is no one's neighbour and is not fingerprinted.
+    [Fact]
+    public async Task EachOpenEpisode_IsComparedWithItsNumberedNeighbours()
+    {
+        using var scope = Scope();
+        var fingerprinted = new List<int>();
+        var (_, ffmpeg, database) = CreateSeason(
+            [],
+            fingerprints: episode =>
+            {
+                fingerprinted.Add(episode.EpisodeNumber);
+                return SharedAudioFingerprint(episode, episode.EpisodeNumber == 10 ? SharedAudioFirstPoint - 1 : DefaultSharedAudioLastPoint);
+            });
+        var seasonId = Guid.NewGuid();
+        var episodes = new[] { 1, 5, 6, 7, 9, 10 }.Select(number => Episode(seasonId, number)).ToList();
+        foreach (var episode in episodes)
+        {
+            episode.Chapters = episode.EpisodeNumber switch
+            {
+                6 => [],
+                10 => [Chapter("Main", 0), Chapter("Credits", 800), Chapter("Epilogue", 860)],
+                _ => [Chapter("Main", 0), Chapter("Credits", PointTime(SharedAudioFirstPoint))],
+            };
+        }
+
+        await CreatePass(ffmpeg, database).RunAsync(episodes, AnalyzerAction.Default, ffmpegValid: true, CancellationToken.None);
+
+        var credits = Assert.Single(await database.GetSegmentsAsync(episodes[2].EpisodeId), row => row.Type == AnalysisMode.Credits);
+        Assert.NotEqual(SegmentSource.Chapter, credits.Source);
+        Assert.Equal(PointTime(SharedAudioFirstPoint), credits.ToSegment().Start, 0.5);
+        Assert.Equal([5, 6, 7, 9, 10], fingerprinted.Order());
+    }
+
+    // Specials without episode numbers all count as number 0, so each is the others' neighbour.
+    // A credits chapter to the end settles three of them without a cached fingerprint; the fourth
+    // has no chapters and is the only open episode. Every neighbour is compared, not just the
+    // first two: those fail to fingerprint here, and the third is the only reference left.
+    [Fact]
+    public async Task LoneOpenEpisode_IsComparedWithAllItsNumberedNeighbours()
+    {
+        using var scope = Scope();
+        var seasonId = Guid.NewGuid();
+        var episodes = Enumerable.Range(0, 4).Select(_ => Episode(seasonId, 0)).ToList();
+        var attempted = new List<QueuedEpisode>();
+        var (_, ffmpeg, database) = CreateSeason(
+            [],
+            fingerprintFailure: episode =>
+            {
+                attempted.Add(episode);
+                return episode == episodes[0] || episode == episodes[1] ? new FingerprintException("no audio") : null;
+            },
+            fingerprints: episode => SharedAudioFingerprint((uint)episodes.IndexOf(episode) + 1, DefaultSharedAudioLastPoint));
+        foreach (var episode in episodes.Take(3))
+        {
+            episode.Chapters = [Chapter("Main", 0), Chapter("Credits", PointTime(SharedAudioFirstPoint))];
+        }
+
+        await CreatePass(ffmpeg, database).RunAsync(episodes, AnalyzerAction.Default, ffmpegValid: true, CancellationToken.None);
+
+        Assert.Equal(episodes.ToHashSet(), attempted.ToHashSet());
+        var credits = Assert.Single(await database.GetSegmentsAsync(episodes[3].EpisodeId), row => row.Type == AnalysisMode.Credits);
+        Assert.NotEqual(SegmentSource.Chapter, credits.Source);
+        Assert.Equal(PointTime(SharedAudioFirstPoint), credits.ToSegment().Start, 0.5);
     }
 
     [Fact]
@@ -960,6 +1106,22 @@ public sealed class TestCreditsPass
     }
 
     [Fact]
+    public async Task ShortCardRemnantBeforePreviewChapter_IsNotStoredAsCredits()
+    {
+        using var scope = Scope();
+        var chapters = new[] { Chapter("Main", 0), Chapter("Ending", 900), Chapter("Preview", 975) };
+        var (episodes, ffmpeg, database) = CreateSeason(
+            [(970, Duration, 0, KeyframeVisuals.Card)],
+            chapters: chapters);
+
+        await CreatePass(ffmpeg, database, config: new PluginConfiguration { EnhanceChapterCredits = true })
+            .RunAsync(episodes, AnalyzerAction.Default, ffmpegValid: false, CancellationToken.None);
+
+        var row = Assert.Single(await database.GetSegmentsAsync(episodes[0].EpisodeId));
+        Assert.Equal((900, 975, SegmentSource.Chapter), (row.ToSegment().Start, row.ToSegment().End, row.Source));
+    }
+
+    [Fact]
     public async Task DarkLeadInBeforeTheBlackRoll_StaysOutOfTheCardCandidate()
     {
         // 900 to 940 is 90 percent black and a black page to the visuals, 942 to 978 is the roll, cards
@@ -1165,7 +1327,7 @@ public sealed class TestCreditsPass
         using var scope = Scope();
         var (episodes, ffmpeg, database) = CreateSeason();
         episodes[0].Chapters = [Chapter("Main", 0), Chapter("Ending", 900), Chapter("Preview", 920)];
-        var config = new PluginConfiguration { IntroEndOffset = 30 };
+        var config = new PluginConfiguration { CreditsEndOffset = 30 };
 
         await CreatePass(ffmpeg, database, config: config).RunAsync(episodes, AnalyzerAction.Default, ffmpegValid: true, CancellationToken.None);
 
@@ -1250,7 +1412,7 @@ public sealed class TestCreditsPass
             [new Segment(episodes[0].EpisodeId, new TimeRange(750, Duration))], SegmentSource.Combined, currentHash);
         await database.MarkItemsAnalyzedAsync(AnalysisMode.Credits, [episodes[0].EpisodeId], currentHash);
         var snapshot = await database.GetSeasonQueueSnapshotAsync(episodes[0].SeasonId, episodes.Select(e => e.EpisodeId).ToArray());
-        var verifier = new QueueVerifier(config, [AnalysisMode.Credits], snapshot, true);
+        var verifier = new QueueVerifier(config, [AnalysisMode.Credits], snapshot, true, new SeasonHashInputs(string.Empty));
         foreach (var episode in episodes)
         {
             verifier.Classify(episode);
@@ -1293,6 +1455,27 @@ public sealed class TestCreditsPass
         => new(NullLoggerFactory.Instance, ffmpeg, cache ?? DatabaseTestHelpers.CreateTempCacheService(), database, config ?? new PluginConfiguration());
 
     /// <summary>
+    /// Fingerprints of a season whose episodes share an ending from <see cref="SharedAudioFirstPoint"/>
+    /// to <paramref name="endingLastPoint"/>. The episodes in <paramref name="previewSharers"/> also
+    /// share the audio of the preview after it, from <see cref="ArcPreviewFirstPoint"/> to the end,
+    /// as a story arc's episodes do; between the two, about 3.6 s of each episode's own audio stand
+    /// in for the break. Every other point is the episode's own, so pairs share nothing else.
+    /// </summary>
+    private static Func<QueuedEpisode, uint[]> EndingThenArcPreview(int endingLastPoint, params int[] previewSharers)
+        => episode =>
+        {
+            var points = new uint[3600];
+            for (var i = 0; i < points.Length; i++)
+            {
+                points[i] = i >= SharedAudioFirstPoint && i <= endingLastPoint ? 0x40000000u + ((uint)i * 7919u)
+                    : i >= ArcPreviewFirstPoint && previewSharers.Contains(episode.EpisodeNumber) ? 0x60000000u + ((uint)i * 6151u)
+                    : ((uint)i * 2654435761u) ^ ((uint)episode.EpisodeNumber * 0x9E3779B9u);
+            }
+
+            return points;
+        };
+
+    /// <summary>
     /// A two-episode season over the stub. Each episode's keyframe scan comes from one keyframe list
     /// (see <see cref="ScanOf"/>). When <paramref name="spans"/> is null the pages from 950 to the end
     /// are a 95 percent black roll with lettering whose first page follows a cut; an empty list gives
@@ -1302,19 +1485,20 @@ public sealed class TestCreditsPass
     /// Silence and keyframe lookups return nothing so end adjustment leaves ends alone.
     /// </summary>
     private static (List<QueuedEpisode> Episodes, StubFFmpegService Ffmpeg, IntroSkipperDatabase Database) CreateSeason(
-        (double From, double To, int Percentage, Func<double, KeyframeVisual?> Visual)[]? spans = null,
+        (double From, double To, int Percentage, KeyframeVisual? Visual)[]? spans = null,
         int sharedAudioLastPoint = DefaultSharedAudioLastPoint,
         Func<QueuedEpisode, Exception?>? fingerprintFailure = null,
         Func<QueuedEpisode, Exception?>? scanFailure = null,
         Func<QueuedEpisode, TimeRange, int, int, AnalysisMode, BlackFrame[]>? rangeScan = null,
-        Func<QueuedEpisode, TimeRange, KeyframeVisual[]?>? cutDecode = null,
+        Func<QueuedEpisode, TimeRange, CutFrame[]?>? cutDecode = null,
         Func<QueuedEpisode, TimeRange, AnalysisMode, double[]>? keyFrames = null,
         ChapterInfo[]? chapters = null,
         Func<TimeRange, BlackInterval[]>? blackIntervals = null,
-        Func<QueuedEpisode, uint[]>? fingerprints = null)
+        Func<QueuedEpisode, uint[]>? fingerprints = null,
+        int episodeCount = 2)
     {
         var seasonId = Guid.NewGuid();
-        var episodes = Enumerable.Range(1, 2).Select(number => Episode(seasonId, number)).ToList();
+        var episodes = Enumerable.Range(1, episodeCount).Select(number => Episode(seasonId, number)).ToList();
         episodes.ForEach(episode => episode.Chapters = chapters ?? []);
         var scanSpans = spans ?? [(BlackStart, Duration, 95, KeyframeVisuals.BlackAfterCut)];
 
@@ -1355,7 +1539,7 @@ public sealed class TestCreditsPass
     /// keyframe inside one of the <paramref name="spans"/>, given in file time, takes that span's
     /// black percentage and visual; any other keyframe is busy content, not black.
     /// </summary>
-    private static KeyframePage[] ScanOf(QueuedEpisode episode, (double From, double To, int Percentage, Func<double, KeyframeVisual?> Visual)[] spans)
+    private static KeyframePage[] ScanOf(QueuedEpisode episode, (double From, double To, int Percentage, KeyframeVisual? Visual)[] spans)
     {
         var start = episode.CreditsFingerprintStart;
         return Pages(Keyframes(0, episode.Duration - start, 2, [.. spans.Select(span => (span.From - start, span.To - start, span.Percentage, span.Visual))]));
@@ -1380,8 +1564,12 @@ public sealed class TestCreditsPass
     }
 
     private static uint[] SharedAudioFingerprint(QueuedEpisode episode, int sharedAudioLastPoint)
+        => SharedAudioFingerprint((uint)episode.EpisodeNumber, sharedAudioLastPoint);
+
+    // The audio outside the shared region differs between two distinct keys.
+    private static uint[] SharedAudioFingerprint(uint key, int sharedAudioLastPoint)
     {
-        var mask = 0x11111111u * (uint)episode.EpisodeNumber;
+        var mask = 0x11111111u * key;
         var points = new uint[3600];
         for (var i = 0; i < points.Length; i++)
         {

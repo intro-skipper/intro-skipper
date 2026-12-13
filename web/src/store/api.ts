@@ -8,6 +8,7 @@ import type {
     SegmentUpdateRequest,
     AnalyzerActions,
     AnalysisOverrides,
+    UpdateAnalysisOverrides,
     ScanStatus,
     PluginInfo,
     LibraryStorage,
@@ -225,7 +226,7 @@ export function getAnalysisOverrides(
 
 export function updateAnalysisOverrides(
     id: string,
-    overrides: AnalysisOverrides,
+    overrides: UpdateAnalysisOverrides,
     signal?: AbortSignal,
 ): Promise<ApiResult<null>> {
     return request<null>("Intros/AnalysisOverrides/UpdateSeason", {
@@ -349,6 +350,10 @@ export function rebuildDatabase(
 ): Promise<ApiResult<null>> {
     const query = options?.forceCleanOnBackupFailure ? "?forceCleanOnBackupFailure=true" : "";
     return request<null>("Intros/RebuildDatabase" + query, { method: "POST", signal });
+}
+
+export function recheckAnalysis(signal?: AbortSignal): Promise<ApiResult<null>> {
+    return request<null>("Intros/RecheckAnalysis", { method: "POST", signal });
 }
 
 export function resetConfiguration(signal?: AbortSignal): Promise<ApiResult<null>> {

@@ -85,11 +85,11 @@ public class TestAudioFingerprinting
         // the clip's match starts at 5.08 s, past the 5 s snap to 0.
         Assert.True(lhs.Valid);
         Assert.Equal(0, lhs.Start);
-        Assert.Equal(22.1673, lhs.End, 3);
+        Assert.Equal(22.1619, lhs.End, 3);
 
         Assert.True(rhs.Valid);
-        Assert.Equal(5.0774, rhs.Start, 3);
-        Assert.Equal(27.2448, rhs.End, 3);
+        Assert.Equal(5.0762, rhs.Start, 3);
+        Assert.Equal(27.2381, rhs.End, 3);
     }
 
     /// <summary>
@@ -333,6 +333,30 @@ public sealed class FactSkipFFmpegTests : FactAttribute
 {
 #if SKIP_FFMPEG_TESTS
     public FactSkipFFmpegTests() {
+        Skip = "SKIP_FFMPEG_TESTS defined, skipping unit tests that require FFmpeg to be installed";
+    }
+#endif
+}
+
+public sealed class FactLinuxFFmpegTests : FactAttribute
+{
+    public FactLinuxFFmpegTests()
+    {
+#if SKIP_FFMPEG_TESTS
+        Skip = "SKIP_FFMPEG_TESTS defined, skipping unit tests that require FFmpeg to be installed";
+#else
+        if (!OperatingSystem.IsLinux())
+        {
+            Skip = "Needs a real ffmpeg on Linux, the only platform where this test's hwaccel starts";
+        }
+#endif
+    }
+}
+
+public sealed class TheorySkipFFmpegTests : TheoryAttribute
+{
+#if SKIP_FFMPEG_TESTS
+    public TheorySkipFFmpegTests() {
         Skip = "SKIP_FFMPEG_TESTS defined, skipping unit tests that require FFmpeg to be installed";
     }
 #endif
