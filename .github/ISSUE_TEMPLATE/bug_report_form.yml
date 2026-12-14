@@ -45,6 +45,8 @@ body:
           required: false
         - label: Portable
           required: false
+        - label: Package
+          required: false
 
   - type: input
     attributes:
