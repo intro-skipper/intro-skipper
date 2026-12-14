@@ -498,13 +498,14 @@ public class TestFFmpegService
     {
         var keyframes = await FfmpegTestHelpers.CreateFFmpegService().DetectKeyFramesAsync(
             FfmpegTestHelpers.QueueFile("video/seek-sample.mp4"),
-            new(1.234567, 3.5),
+            new(4.234567, 6.5),
             AnalysisMode.Introduction,
             new PluginConfiguration());
 
         // The fixture's keyframes are at whole seconds; reconstructing from a rebased PTS used to
-        // report the first one as 2.000009 for this seek position.
-        Assert.Equal([2, 3], keyframes);
+        // report the first one as 5.000009. The start also exceeds this window's duration, so the
+        // output cutoff must use the absolute media timestamp (6.5), not the elapsed duration.
+        Assert.Equal([5, 6], keyframes);
     }
 
     /// <summary>

@@ -474,7 +474,7 @@ internal sealed partial class FFmpegService : IFFmpegService
     public async Task<double[]> DetectKeyFramesAsync(QueuedEpisode episode, TimeRange range, AnalysisMode mode, PluginConfiguration config, CancellationToken cancellationToken = default)
     {
         // Preserve source timestamps so adding the seek position cannot accumulate stream-time-base
-        // rounding. -t limits this scan by elapsed duration while parsed times stay on the media clock.
+        // rounding. The output limit must use that same zero-based media timestamp domain.
         var showinfo = FilterInstance.Draw("showinfo");
         var keyframes = await RunCachedScanAsync(
             episode,
@@ -489,7 +489,7 @@ internal sealed partial class FFmpegService : IFFmpegService
                 return
                 [
                     .. KeyframeInput(codec, range.Start, episode.Path, preserveTimestamps: true),
-                    "-t", range.Duration.ToString(CultureInfo.InvariantCulture),
+                    "-to", range.End.ToString(CultureInfo.InvariantCulture),
                     "-an", "-dn", "-sn",
                     "-vf", KeyframeFilters(codec, showinfo.Name),
                     "-f", "null", "-",
