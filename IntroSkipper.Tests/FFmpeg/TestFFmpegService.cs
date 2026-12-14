@@ -490,6 +490,24 @@ public class TestFFmpegService
     }
 
     /// <summary>
+    /// A seek position between stream timestamps must not be added back to FFmpeg's already
+    /// rebased and quantized keyframe times.
+    /// </summary>
+    [FactSkipFFmpegTests]
+    public async Task DetectKeyFramesAsync_KeepsSourceTimestampsForNonzeroSeek()
+    {
+        var keyframes = await FfmpegTestHelpers.CreateFFmpegService().DetectKeyFramesAsync(
+            FfmpegTestHelpers.QueueFile("video/seek-sample.mp4"),
+            new(1.234567, 3.5),
+            AnalysisMode.Introduction,
+            new PluginConfiguration());
+
+        // The fixture's keyframes are at whole seconds; reconstructing from a rebased PTS used to
+        // report the first one as 2.000009 for this seek position.
+        Assert.Equal([2, 3], keyframes);
+    }
+
+    /// <summary>
     /// A title holding line feeds prints whole lines, here a block as metadata=print writes it for
     /// a frame that differs from the one before by more than any frame of the clip. Only the
     /// decode's own metadata instance reports a frame, so the block adds none.

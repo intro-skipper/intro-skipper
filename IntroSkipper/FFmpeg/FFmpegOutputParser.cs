@@ -72,7 +72,7 @@ internal static partial class FFmpegOutputParser
     }
 
     // Reads the keyframe times a showinfo@token instance lists, each line from its log context on.
-    internal static double[] ParseKeyFrames(string raw, FilterInstance showinfo, double rangeStart, ILogger? logger = null)
+    internal static double[] ParseKeyFrames(string raw, FilterInstance showinfo, ILogger? logger = null)
     {
         var keyframes = new List<double>();
 
@@ -93,7 +93,7 @@ internal static partial class FFmpegOutputParser
 
             if (double.TryParse(ptsTimeStr, CultureInfo.InvariantCulture, out var timestamp))
             {
-                keyframes.Add(timestamp + rangeStart);
+                keyframes.Add(timestamp);
             }
             else if (logger is not null)
             {
