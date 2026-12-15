@@ -13,6 +13,7 @@ using System.Threading.Tasks;
 using IntroSkipper.Configuration;
 using IntroSkipper.Controllers;
 using IntroSkipper.Data;
+using IntroSkipper.FFmpeg;
 using IntroSkipper.SegmentChanges;
 using IntroSkipper.Services;
 using MediaBrowser.Controller.Entities;
@@ -27,8 +28,8 @@ using Xunit;
 /// The analysis queue over the real analyzer, a fake library holding one season with one
 /// episode on disk, and a fake clock. Every pass that analyzes something goes through the
 /// ffmpeg stub's version check, which the harness can park on a gate to hold a pass in
-/// flight; a completed pass leaves an analysis record for the episode. A manual scan's
-/// erase goes through a stub over the real eraser, so a test can fail or park it.
+/// flight; a completed pass leaves an analysis record for the episode. A manual scan checks
+/// FFmpeg before its erase, which goes through a stub over the real eraser so a test can fail or park it.
 /// </summary>
 public sealed class TestAnalysisScheduler
 {
@@ -93,7 +94,7 @@ public sealed class TestAnalysisScheduler
     }
 
     [Fact]
-    public async Task ManualScan_RunsAsItsOwnPassAheadOfALibraryPass_ErasingFirst()
+    public async Task ManualScan_RunsAsItsOwnPassAheadOfALibraryPass_CheckingBeforeErasing()
     {
         await using var h = await QueueHarness.StartAsync(gated: true);
         var changed = h.Queue.ItemChangedAsync(h.EpisodeId);
@@ -107,7 +108,7 @@ public sealed class TestAnalysisScheduler
         h.Ffmpeg.Gate.SetResult();
 
         await Task.WhenAll(changed, scan, library).WaitAsync(Timeout);
-        Assert.Equal(["analyze", "erase", "analyze", "analyze"], h.Events);
+        Assert.Equal(["analyze", "analyze", "erase", "analyze"], h.Events);
     }
 
     [Fact]
@@ -127,7 +128,7 @@ public sealed class TestAnalysisScheduler
         h.Ffmpeg.Gate.SetResult();
 
         await Task.WhenAll(first, repeat, third).WaitAsync(Timeout);
-        Assert.Equal(["erase", "analyze", "erase", "analyze"], h.Events);
+        Assert.Equal(["analyze", "erase", "analyze", "erase"], h.Events);
         Assert.Equal(new ManualScanStatus(Queued: false, Failed: false), h.Queue.ScanStatus(h.SeasonId));
     }
 
@@ -203,9 +204,9 @@ public sealed class TestAnalysisScheduler
         var exception = await Assert.ThrowsAsync<InvalidOperationException>(() => failed.WaitAsync(Timeout));
         Assert.Equal("erase failed", exception.Message);
 
-        // Nothing was erased, so nothing was analyzed over the records still in place,
+        // The check happened first, but nothing was analyzed over the records still in place,
         // and the failure is remembered for the dashboard until a scan of the key completes.
-        Assert.Equal(0, h.Ffmpeg.VersionCheckCalls);
+        Assert.Equal(1, h.Ffmpeg.VersionCheckCalls);
         Assert.Equal(new ManualScanStatus(Queued: false, Failed: true), h.Queue.ScanStatus(h.SeasonId));
 
         await h.Scan().WaitAsync(Timeout);
@@ -216,7 +217,7 @@ public sealed class TestAnalysisScheduler
     [Fact]
     public async Task ManualScan_FollowUpQueuedBehindAFailingScan_ReportsItsOwnResult()
     {
-        await using var h = await QueueHarness.StartAsync(gated: true);
+        await using var h = await QueueHarness.StartAsync(gated: true, gatedCheckNumber: 2);
         var eraseEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var eraseGate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var erases = 0;
@@ -496,16 +497,18 @@ public sealed class TestAnalysisScheduler
 
     // Parks every pass at its ffmpeg version check until the gate opens; a released gate
     // lets every later pass through.
-    private sealed class GatedFfmpeg(bool gated) : StubFFmpegService
+    private sealed class GatedFfmpeg(bool gated, int gatedCheckNumber) : StubFFmpegService
     {
+        private int _checkCount;
+
         public TaskCompletionSource Entered { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
         public TaskCompletionSource Gate { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
-        public override async Task<bool> CheckFFmpegVersionAsync(CancellationToken cancellationToken = default)
+        public override async Task<(bool Valid, FFmpegCheckResult Result)> CheckFFmpegVersionWithResultAsync(CancellationToken cancellationToken = default)
         {
-            var result = await base.CheckFFmpegVersionAsync(cancellationToken);
-            if (gated)
+            var result = await base.CheckFFmpegVersionWithResultAsync(cancellationToken);
+            if (gated && Interlocked.Increment(ref _checkCount) == gatedCheckNumber)
             {
                 Entered.TrySetResult();
                 await Gate.Task.WaitAsync(cancellationToken);
@@ -520,7 +523,7 @@ public sealed class TestAnalysisScheduler
         private readonly EntrypointTestHelpers.PluginInstanceScope _scope;
         private readonly List<string> _events = [];
 
-        private QueueHarness(bool gated, Func<bool>? versionCheck, int seasonNumber)
+        private QueueHarness(bool gated, Func<bool>? versionCheck, int seasonNumber, int gatedCheckNumber)
         {
             var config = new PluginConfiguration
             {
@@ -544,7 +547,7 @@ public sealed class TestAnalysisScheduler
                 id => items.GetItemById(id));
             EntrypointTestHelpers.SetPrivateField(Plugin.Instance!, "_libraryManager", library);
 
-            Ffmpeg = new GatedFfmpeg(gated)
+            Ffmpeg = new GatedFfmpeg(gated, gatedCheckNumber)
             {
                 VersionCheck = () =>
                 {
@@ -604,11 +607,11 @@ public sealed class TestAnalysisScheduler
             }
         }
 
-        public static QueueHarness Create(bool gated = false, Func<bool>? versionCheck = null, int seasonNumber = 1) => new(gated, versionCheck, seasonNumber);
+        public static QueueHarness Create(bool gated = false, Func<bool>? versionCheck = null, int seasonNumber = 1, int gatedCheckNumber = 1) => new(gated, versionCheck, seasonNumber, gatedCheckNumber);
 
-        public static async Task<QueueHarness> StartAsync(bool gated = false, Func<bool>? versionCheck = null, int seasonNumber = 1)
+        public static async Task<QueueHarness> StartAsync(bool gated = false, Func<bool>? versionCheck = null, int seasonNumber = 1, int gatedCheckNumber = 1)
         {
-            var harness = Create(gated, versionCheck, seasonNumber);
+            var harness = Create(gated, versionCheck, seasonNumber, gatedCheckNumber);
             await harness.Queue.StartAsync(CancellationToken.None);
             return harness;
         }

@@ -67,13 +67,15 @@ public partial class BaseItemAnalyzerTask(
     /// <param name="cancellationToken">Cancellation token.</param>
     /// <param name="itemIds">Ids of the seasons, movies or episodes to analyze, or <see langword="null"/> for the whole library.</param>
     /// <param name="manualScan">Whether a manual scan requested the pass, which analyzes Season 0 even while <see cref="PluginConfiguration.AnalyzeSeasonZero"/> is off.</param>
+    /// <param name="precheckedFfmpegCheck">The capability result already checked by the manual-scan queue before it erased existing analysis.</param>
     /// <returns>A task representing the asynchronous operation.</returns>
     /// <exception cref="AggregateException">A scoped pass could not analyze a season or resolve a series.</exception>
     public async Task AnalyzeItemsAsync(
         IProgress<double> progress,
         CancellationToken cancellationToken,
         IReadOnlyCollection<Guid>? itemIds = null,
-        bool manualScan = false)
+        bool manualScan = false,
+        (bool Valid, FFmpegCheckResult Result)? precheckedFfmpegCheck = null)
     {
         if (itemIds?.Count == 0)
         {
@@ -81,7 +83,13 @@ public partial class BaseItemAnalyzerTask(
             return;
         }
 
-        var (modes, ffmpegValid) = await StartRunAsync(cancellationToken).ConfigureAwait(false);
+        var (modes, ffmpegCheck) = await StartRunAsync(precheckedFfmpegCheck, cancellationToken).ConfigureAwait(false);
+
+        if (!ffmpegCheck.Valid && ffmpegCheck.Result.IsInconclusive)
+        {
+            LogFFmpegCheckInconclusive(_logger, ffmpegCheck.Result.Status);
+            throw new FFmpegCapabilityCheckInconclusiveException(ffmpegCheck.Result.Status);
+        }
 
         // A scoped run resolves only the series and movies owning the requested items. A
         // full run resolves every series and movie.
@@ -114,7 +122,7 @@ public partial class BaseItemAnalyzerTask(
         await Parallel.ForEachAsync(
             SeasonsInScope(owners, scope, failures, progress),
             options,
-            (season, ct) => new ValueTask(TryAnalyzeSeasonAsync(season, modes, ffmpegValid, manualScan, failures, ct))).ConfigureAwait(false);
+            (season, ct) => new ValueTask(TryAnalyzeSeasonAsync(season, modes, ffmpegCheck.Valid, manualScan, failures, ct))).ConfigureAwait(false);
         progress.Report(100);
         if (failures is { IsEmpty: false })
         {
@@ -176,9 +184,19 @@ public partial class BaseItemAnalyzerTask(
         }
     }
 
+    /// <summary>
+    /// Checks FFmpeg once so a manual scan can reject an inconclusive result before it erases existing analysis.
+    /// </summary>
+    /// <param name="cancellationToken">Cancels the caller's wait for the shared capability check.</param>
+    /// <returns>The capability verdict and the result details from that same check.</returns>
+    internal Task<(bool Valid, FFmpegCheckResult Result)> CheckFFmpegCapabilityAsync(CancellationToken cancellationToken)
+        => _ffmpegService.CheckFFmpegVersionWithResultAsync(cancellationToken);
+
     // The modes the configuration enables and whether ffmpeg supports chromaprint,
-    // probed once per run.
-    private async Task<(IReadOnlyList<AnalysisMode> Modes, bool FfmpegValid)> StartRunAsync(CancellationToken cancellationToken)
+    // probed once per run unless the manual-scan queue already checked it.
+    private async Task<(IReadOnlyList<AnalysisMode> Modes, (bool Valid, FFmpegCheckResult Result) FfmpegCheck)> StartRunAsync(
+        (bool Valid, FFmpegCheckResult Result)? precheckedFfmpegCheck,
+        CancellationToken cancellationToken)
     {
         List<AnalysisMode> modes = [
             .. Config.ScanIntroduction ? [AnalysisMode.Introduction] : Array.Empty<AnalysisMode>(),
@@ -188,14 +206,17 @@ public partial class BaseItemAnalyzerTask(
             .. Config.ScanCommercial ? [AnalysisMode.Commercial] : Array.Empty<AnalysisMode>()
         ];
 
-        var ffmpegValid = await _ffmpegService.CheckFFmpegVersionAsync(cancellationToken).ConfigureAwait(false);
-        if (!ffmpegValid)
+        var ffmpegCheck = precheckedFfmpegCheck ?? (await _ffmpegService.CheckFFmpegVersionWithResultAsync(cancellationToken).ConfigureAwait(false));
+        if (!ffmpegCheck.Valid)
         {
             LogSkippingChromaprint(_logger);
         }
 
-        return (modes, ffmpegValid);
+        return (modes, ffmpegCheck);
     }
+
+    [LoggerMessage(Level = LogLevel.Warning, Message = "Skipping analysis because the FFmpeg capability check was inconclusive ({Status}); run the scan again to retry")]
+    private static partial void LogFFmpegCheckInconclusive(ILogger logger, string status);
 
     /// <summary>
     /// Verifies one season against the stored analysis state, reopens what a replaced file
@@ -208,6 +229,7 @@ public partial class BaseItemAnalyzerTask(
         IReadOnlyList<AnalysisMode> settledResetModes = [];
         HashSet<Guid> clearedCreditsDerivedPreviewIds = [];
 
+        var recheckRequest = await _database.GetAnalysisRecheckRequestAsync(cancellationToken).ConfigureAwait(false);
         var overrides = await _database.GetAnalysisOverridesAsync(season.Key, cancellationToken).ConfigureAwait(false);
         var previewChoice = overrides.PreviewFromCreditsEnd ?? Config.LegacyPreviewFromCreditsEnd(season.Episodes);
         foreach (var episode in season.Episodes)
@@ -217,6 +239,7 @@ public partial class BaseItemAnalyzerTask(
             episode.PreviewFromCreditsEndOverride = previewChoice;
             episode.SubtitleRecapDetectionOverride = overrides.SubtitleRecapDetection;
             episode.SubtitlePreviewDetectionOverride = overrides.SubtitlePreviewDetection;
+            episode.RecheckRequest = recheckRequest;
         }
 
         var episodes = await VerifyQueueAsync(season.Episodes, modes, ffmpegValid, cancellationToken).ConfigureAwait(false);
@@ -332,17 +355,7 @@ public partial class BaseItemAnalyzerTask(
             : AnalyzerAction.Default;
         var creditsHashes = episodes.ToDictionary(
             episode => episode.EpisodeId,
-            episode => ConfigHasher.Analysis(
-                Config,
-                AnalysisMode.Credits,
-                creditsAction,
-                ffmpegValid,
-                episode.AnalysisPercentOverride,
-                episode.AnalysisLengthLimitOverride,
-                ShouldDerivePreview(episode, Config),
-                episode.SubtitleRecapDetectionOverride,
-                episode.SubtitlePreviewDetectionOverride,
-                chapterSource: episode.ChaptersSource ?? Config.ChapterSource));
+            episode => ConfigHasher.Analysis(Config, AnalysisMode.Credits, creditsAction, ffmpegValid, HashInputs(episode, Config), chapterSource: episode.ChaptersSource));
         var completedSettledModes = new List<AnalysisMode>(settledResetModes.Count);
 
         try
@@ -393,29 +406,19 @@ public partial class BaseItemAnalyzerTask(
         {
             List<QueuedEpisode> creditsPreviewEpisodes = [.. episodes
                 .Where(episode => episode.GetAnalyzed(AnalysisMode.Credits) is EpisodeState.Analyzed or EpisodeState.NoSegments or EpisodeState.UserProvided)];
-            foreach (var episode in creditsPreviewEpisodes)
-            {
-                episode.AnalysisConfigHash = creditsHashes[episode.EpisodeId];
-            }
 
-            // A failed or unreadable episode can still derive from its retained Credits rows.
-            // Use their hash so refreshing or creating that fallback Preview does not make it
-            // appear newer than the Credits result that feeds it.
             foreach (var episode in episodes.Where(episode => episode.GetAnalyzed(AnalysisMode.Credits) is EpisodeState.NotAnalyzed or EpisodeState.AnalysisFailed))
             {
                 var retainedCredits = await _database.GetSegmentsAsync(episode.EpisodeId, cancellationToken: cancellationToken).ConfigureAwait(false);
-                var retainedCreditsHashes = retainedCredits
-                    .Where(segment => segment.Type == AnalysisMode.Credits && segment.State == SegmentState.Active && segment.Source != SegmentSource.User)
-                    .Select(segment => segment.ConfigHash)
-                    .Distinct(StringComparer.Ordinal)
-                    .ToArray();
-                if (retainedCreditsHashes.Length != 1)
+                if (retainedCredits.Any(segment => segment.Type == AnalysisMode.Credits && segment.State == SegmentState.Active && segment.Source != SegmentSource.User))
                 {
-                    continue;
+                    creditsPreviewEpisodes.Add(episode);
                 }
+            }
 
-                episode.AnalysisConfigHash = retainedCreditsHashes[0];
-                creditsPreviewEpisodes.Add(episode);
+            foreach (var episode in creditsPreviewEpisodes)
+            {
+                episode.AnalysisConfigHash = creditsHashes[episode.EpisodeId];
             }
 
             await AnimePreviewDeriver.DeriveAsync(
@@ -660,16 +663,7 @@ public partial class BaseItemAnalyzerTask(
             snapshot = await _database.GetSeasonQueueSnapshotAsync(candidates[0].SeasonId, [.. candidates.Select(c => c.EpisodeId)], cancellationToken).ConfigureAwait(false);
         }
 
-        var verifier = new QueueVerifier(
-            config,
-            modes,
-            snapshot,
-            ffmpegValid,
-            candidates[0].AnalysisPercentOverride,
-            candidates[0].AnalysisLengthLimitOverride,
-            previewFromCreditsEnd,
-            candidates[0].SubtitleRecapDetectionOverride,
-            candidates[0].SubtitlePreviewDetectionOverride);
+        var verifier = new QueueVerifier(config, modes, snapshot, ffmpegValid, HashInputs(candidates[0], config));
         var sidecarFolders = new SubtitleSidecarFiles.FolderListings();
 
         foreach (var candidate in candidates)
@@ -722,6 +716,8 @@ public partial class BaseItemAnalyzerTask(
         verifier.LogAnalysisReasons(_logger, verified);
         await _database.BackfillFileVersionsAsync(verifier.FileVersionBackfill, cancellationToken).ConfigureAwait(false);
 
+        await _database.ConfirmKeepHashesAsync(verifier.KeepConfirmations, cancellationToken).ConfigureAwait(false);
+
         return verified;
     }
 
@@ -754,6 +750,10 @@ public partial class BaseItemAnalyzerTask(
     /// The analyzers read each item's chapters only from <see cref="QueuedEpisode.Chapters"/>,
     /// which the season pass fills through <see cref="ReadChaptersAsync"/> before any mode
     /// runs. A caller that skips the season pass sets them itself.
+    /// <para>
+    /// The mode records the episodes not analyzed when it starts, and those settled with no
+    /// segments when the analyzers rerun them, less the ones that end <see cref="EpisodeState.AnalysisFailed"/>.
+    /// </para>
     /// </remarks>
     /// <param name="items">Media items to analyze.</param>
     /// <param name="mode">Analysis mode.</param>
@@ -781,6 +781,9 @@ public partial class BaseItemAnalyzerTask(
             return;
         }
 
+        QueuedEpisode[] opened = [.. items.Where(item => item.GetAnalyzed(mode) == EpisodeState.NotAnalyzed)];
+        QueuedEpisode[] settledWithoutSegments = [.. items.Where(item => item.GetAnalyzed(mode) == EpisodeState.NoSegments)];
+
         // Keep the hash and analyzer on one configuration object. Jellyfin replaces this
         // object when settings are saved, so a save during an awaited setup step must not
         // let the pass write results under a hash from the previous configuration.
@@ -788,17 +791,8 @@ public partial class BaseItemAnalyzerTask(
         var first = items[0];
         var isMovie = first.Category == QueuedMediaCategory.Movie;
 
-        var configHash = ConfigHasher.Analysis(
-            config,
-            mode,
-            action,
-            ffmpegValid,
-            first.AnalysisPercentOverride,
-            first.AnalysisLengthLimitOverride,
-            ShouldDerivePreview(first, config),
-            first.SubtitleRecapDetectionOverride,
-            first.SubtitlePreviewDetectionOverride,
-            chapterSource: first.ChaptersSource);
+        var hashes = ConfigHasher.Record(config, mode, action, ffmpegValid, HashInputs(first, config), first.ChaptersSource);
+        var configHash = hashes.ConfigHash;
 
         if (action == AnalyzerAction.None)
         {
@@ -807,8 +801,8 @@ public partial class BaseItemAnalyzerTask(
             // queued and skipped forever on every subsequent run.
             await _database.MarkItemsAnalyzedAsync(
                 mode,
-                items.Select(i => (i.EpisodeId, config.RecordedFileVersion(i, mode))),
-                configHash,
+                opened.Concat(settledWithoutSegments).Select(i => (i.EpisodeId, config.RecordedFileVersion(i, mode))),
+                hashes,
                 cancellationToken).ConfigureAwait(false);
             return;
         }
@@ -832,6 +826,10 @@ public partial class BaseItemAnalyzerTask(
             .Where(item => !item.NeedsSubtitleOnlyReanalysis(mode))
             .ToArray();
 
+        // The analyzers rerun the episodes settled with no segments only when an open
+        // conventional episode starts them.
+        var conventionalRuns = conventionalItems.Any(item => item.GetAnalyzed(mode) == EpisodeState.NotAnalyzed);
+
         // The cleanup journals the removed rows' projections, so they reach the mirror even
         // if the analyzers below detect nothing new. It covers only the episodes this pass
         // analyzes: an episode an earlier pass settled keeps its rows when a sibling reopens
@@ -852,12 +850,12 @@ public partial class BaseItemAnalyzerTask(
                 cancellationToken).ConfigureAwait(false);
         }
 
-        if (conventionalItems.Any(item => item.GetAnalyzed(mode) == EpisodeState.NotAnalyzed))
+        if (conventionalRuns)
         {
             LogAnalyzingFiles(_logger, mode, conventionalItems.Length, first.SeriesName, first.SeasonNumber);
         }
 
-        if (conventionalItems.Any(item => item.GetAnalyzed(mode) == EpisodeState.NotAnalyzed) && mode == AnalysisMode.Credits)
+        if (conventionalRuns && mode == AnalysisMode.Credits)
         {
             await SetCreditsWindowsAsync(conventionalItems, isMovie, config, cancellationToken).ConfigureAwait(false);
 
@@ -876,7 +874,7 @@ public partial class BaseItemAnalyzerTask(
                 configHash,
                 cancellationToken).ConfigureAwait(false);
         }
-        else if (conventionalItems.Any(item => item.GetAnalyzed(mode) == EpisodeState.NotAnalyzed))
+        else if (conventionalRuns)
         {
             await RunAnalyzerChainAsync(
                 conventionalItems,
@@ -919,29 +917,7 @@ public partial class BaseItemAnalyzerTask(
                 {
                     if (creditsConfigHashes is not null && creditsConfigHashes.TryGetValue(item.EpisodeId, out var creditsConfigHash))
                     {
-                        var creditsState = item.GetAnalyzed(AnalysisMode.Credits);
-                        if (creditsState is EpisodeState.Analyzed or EpisodeState.NoSegments or EpisodeState.UserProvided)
-                        {
-                            item.AnalysisConfigHash = creditsConfigHash;
-                        }
-                        else
-                        {
-                            // A Preview retry can run even when Credits failed or is closed.
-                            // If retained automatic Credits rows feed the Preview, keep their
-                            // hash so a Preview refresh cannot make those fallbacks look stale.
-                            var segments = await _database.GetSegmentsAsync(item.EpisodeId, cancellationToken: cancellationToken).ConfigureAwait(false);
-                            var retainedCreditsHashes = segments
-                                .Where(segment => segment.Type == AnalysisMode.Credits && segment.State == SegmentState.Active && segment.Source != SegmentSource.User)
-                                .Select(segment => segment.ConfigHash)
-                                .Distinct(StringComparer.Ordinal)
-                                .ToArray();
-                            if (retainedCreditsHashes.Length > 1)
-                            {
-                                continue;
-                            }
-
-                            item.AnalysisConfigHash = retainedCreditsHashes.Length == 1 ? retainedCreditsHashes[0] : creditsConfigHash;
-                        }
+                        item.AnalysisConfigHash = creditsConfigHash;
                     }
 
                     unsettled.Add(item);
@@ -951,13 +927,12 @@ public partial class BaseItemAnalyzerTask(
             }
         }
 
-        // Record completed items under this hash, found segments or not. Failed items are omitted so
-        // a transient FFmpeg or analyzer failure remains eligible on the next scan.
         await _database.MarkItemsAnalyzedAsync(
             mode,
-            items.Where(item => item.GetAnalyzed(mode) != EpisodeState.AnalysisFailed)
+            (conventionalRuns ? opened.Concat(settledWithoutSegments) : opened)
+                .Where(item => item.GetAnalyzed(mode) != EpisodeState.AnalysisFailed)
                 .Select(item => (item.EpisodeId, config.RecordedFileVersion(item, mode))),
-            configHash,
+            hashes,
             cancellationToken).ConfigureAwait(false);
     }
 
@@ -1069,6 +1044,17 @@ public partial class BaseItemAnalyzerTask(
     private static bool ShouldDerivePreview(QueuedEpisode episode, PluginConfiguration config)
         => episode.PreviewFromCreditsEndOverride
             ?? (episode.Category == QueuedMediaCategory.AnimeEpisode && config.AnimePreviewFromCreditsEnd);
+
+    // The verifier, the writer and the derived-preview Credits hash all read a season's hash
+    // inputs through this, so they hash the same values. Every episode of a season carries them.
+    private static SeasonHashInputs HashInputs(QueuedEpisode episode, PluginConfiguration config)
+        => new(
+            RecheckRequest: episode.RecheckRequest,
+            AnalysisPercentOverride: episode.AnalysisPercentOverride,
+            AnalysisLengthLimitOverride: episode.AnalysisLengthLimitOverride,
+            PreviewFromCreditsEnd: ShouldDerivePreview(episode, config),
+            SubtitleRecapDetectionOverride: episode.SubtitleRecapDetectionOverride,
+            SubtitlePreviewDetectionOverride: episode.SubtitlePreviewDetectionOverride);
 
     private static bool ShouldCreateCreditsDerivedPreview(QueuedEpisode episode, PluginConfiguration config)
         => config.ScanPreview && ShouldDerivePreview(episode, config);

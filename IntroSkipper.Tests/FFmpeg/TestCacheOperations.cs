@@ -1323,6 +1323,71 @@ public sealed class TestCacheOperations
             software => Assert.Contains("-vf format=yuv420p,showinfo", software, StringComparison.Ordinal));
     }
 
+    /// <summary>
+    /// ffmpeg leaves showinfo's context off a header that follows the HEVC decoder's unfinished line
+    /// about Dolby Vision metadata, so its frame arrives unannounced. The scan runs again with that
+    /// metadata taken out. Other codecs never carry it, so their scan fails at once.
+    /// </summary>
+    [Theory]
+    [InlineData("hevc", 2)]
+    [InlineData("h264", 1)]
+    public async Task KeyframeScan_RunsHevcAgainWithoutDolbyVisionMetadataWhenAHeaderIsLost(string codec, int expectedRuns)
+    {
+        using var scope = new CachingPluginScope();
+        var log = PageLog(0).Replace("[showinfo@TOKEN @ 0x1] n:", "[hevc @ 0x1] Unexpected RPU formatn:", StringComparison.Ordinal);
+        using var ffmpeg = new FakeFfmpegScript(log, Frame, probe: ProbeLog(codec, "yuv420p10le"));
+        var logger = new ScanLogger();
+
+        await Assert.ThrowsAsync<InvalidDataException>(() => scope.CreateFFmpegService(logger).ScanKeyframesAsync(FailedRunEpisode(), scope.Config));
+
+        string[] runs = [.. logger.Processes.Where(process => process.Contains("rawvideo", StringComparison.Ordinal))];
+        Assert.Equal(expectedRuns, runs.Length);
+        Assert.DoesNotContain("-bsf:v", runs[0], StringComparison.Ordinal);
+        Assert.All(runs.Skip(1), run => Assert.Contains("-bsf:v filter_units=remove_types=62", run, StringComparison.Ordinal));
+    }
+
+    /// <summary>
+    /// The pages of the run without Dolby Vision metadata are the scan's result, and they are cached,
+    /// so the next scan of the episode decodes nothing.
+    /// </summary>
+    [Fact]
+    public async Task KeyframeScan_CachesThePagesOfTheRunWithoutDolbyVisionMetadata()
+    {
+        using var scope = new CachingPluginScope();
+        var log = PageLog(1000).Replace("[showinfo@TOKEN @ 0x1] n:", "[hevc @ 0x1] Unexpected RPU formatn:", StringComparison.Ordinal);
+        using var ffmpeg = new FakeFfmpegScript(log, Frame, probe: ProbeLog("hevc", "yuv420p10le"), filteredLog: PageLog(2000), filteredFrames: Frame);
+        var episode = FailedRunEpisode();
+        var logger = new ScanLogger();
+        var service = scope.CreateFFmpegService(logger);
+
+        var pages = await service.ScanKeyframesAsync(episode, scope.Config);
+        var cached = await service.ScanKeyframesAsync(episode, scope.Config);
+
+        Assert.Equal(2.0, Assert.Single(pages).Time);
+        Assert.Equal(pages, cached);
+        Assert.Equal(2, logger.Processes.Count(process => process.Contains("rawvideo", StringComparison.Ordinal)));
+    }
+
+    /// <summary>
+    /// A run without Dolby Vision metadata that fails before its first frame leaves the scan failed,
+    /// so nothing is cached and the next scan decodes again.
+    /// </summary>
+    [Fact]
+    public async Task KeyframeScan_CachesNothingWhenTheRunWithoutDolbyVisionMetadataDecodesNothing()
+    {
+        using var scope = new CachingPluginScope();
+        var log = PageLog(0).Replace("[showinfo@TOKEN @ 0x1] n:", "[hevc @ 0x1] Unexpected RPU formatn:", StringComparison.Ordinal);
+        using var ffmpeg = new FakeFfmpegScript(log, Frame, probe: ProbeLog("hevc", "yuv420p10le"), filteredLog: string.Empty);
+        var episode = FailedRunEpisode();
+        var logger = new ScanLogger();
+        var service = scope.CreateFFmpegService(logger);
+
+        await Assert.ThrowsAsync<InvalidDataException>(() => service.ScanKeyframesAsync(episode, scope.Config));
+        await Assert.ThrowsAsync<InvalidDataException>(() => service.ScanKeyframesAsync(episode, scope.Config));
+
+        Assert.Equal(4, logger.Processes.Count(process => process.Contains("rawvideo", StringComparison.Ordinal)));
+    }
+
     private static QueuedEpisode FailedRunEpisode() => new() { EpisodeId = Guid.NewGuid(), Path = "episode.mkv", Duration = 330, CreditsFingerprintStart = 5, CreditsFingerprintEnd = 35 };
 
     private static Task RunScan(FFmpegService service, string scan, QueuedEpisode episode, PluginConfiguration config) => scan switch
@@ -1391,7 +1456,9 @@ public sealed class TestCacheOperations
     // Stands in for ffmpeg in the scoped plugin, for the ways a real one fails that no file provokes.
     // The codec probe logs probe, which by default names no video stream, and exits 0, or first
     // sleeps for 20 s when probeHangs. A hardware run writes hardwareLog and hardwareFrames, then
-    // exits hardwareExitCode, or first sleeps for 20 s when hardwareHangs. Any other run writes the
+    // exits hardwareExitCode, or first sleeps for 20 s when hardwareHangs. When filteredLog is
+    // set, a run with -bsf:v writes filteredLog and filteredFrames, then exits 0, or 8 when
+    // filteredFrames is not set. Any other run writes the
     // log, then the frames, then exits 3, or first sleeps for 20 s when it hangs. TOKEN in a log
     // stands for the token of the filter instance in the run's arguments, showinfo@token or
     // blackframe@token.
@@ -1399,13 +1466,16 @@ public sealed class TestCacheOperations
     {
         private readonly DirectoryInfo _directory = Directory.CreateTempSubdirectory("IntroSkipper.Tests.");
 
-        public FakeFfmpegScript(string log, byte[] frames, bool hangs = false, string probe = "", string hardwareLog = "", byte[]? hardwareFrames = null, bool hardwareHangs = false, int hardwareExitCode = 1, bool probeHangs = false)
+        public FakeFfmpegScript(string log, byte[] frames, bool hangs = false, string probe = "", string hardwareLog = "", byte[]? hardwareFrames = null, bool hardwareHangs = false, int hardwareExitCode = 1, bool probeHangs = false, string? filteredLog = null, byte[]? filteredFrames = null)
         {
             var logPath = Write("log", log);
             var framesPath = Write("frames", frames);
             var probePath = Write("probe", probe);
             var hardwareLogPath = Write("hardware-log", hardwareLog);
             var hardwareFramesPath = Write("hardware-frames", hardwareFrames ?? []);
+            var filteredLogPath = Write("filtered-log", filteredLog ?? string.Empty);
+            var filteredFramesPath = Write("filtered-frames", filteredFrames ?? []);
+            var filteredExitCode = filteredFrames is null ? 8 : 0;
 
             var script = Path.Join(_directory.FullName, OperatingSystem.IsWindows() ? "ffmpeg.cmd" : "ffmpeg");
             if (OperatingSystem.IsWindows())
@@ -1421,6 +1491,7 @@ public sealed class TestCacheOperations
                     "set \"token=!token:*blackframe@=!\"",
                     "for /f \"delims==\" %%t in (\"!token!\") do set \"token=%%t\"",
                     $"echo %* | findstr /c:\"-hwaccel\" >nul && ({Log(hardwareLogPath)} & type \"{hardwareFramesPath}\" {(hardwareHangs ? "& " + Sleep + " " : string.Empty)}& exit /b {hardwareExitCode})",
+                    .. filteredLog is null ? Array.Empty<string>() : [$"echo %* | findstr /c:\"-bsf:v\" >nul && ({Log(filteredLogPath)} & type \"{filteredFramesPath}\" & exit /b {filteredExitCode})"],
                     Log(logPath),
                     $"type \"{framesPath}\"",
                     .. hangs ? [Sleep] : Array.Empty<string>(),
@@ -1433,6 +1504,7 @@ public sealed class TestCacheOperations
                     $"case \"$*\" in *-frames:v*) cat '{probePath}' >&2; {(probeHangs ? "sleep 20; " : string.Empty)}exit 0 ;; esac",
                     @"token=$(printf '%s' ""$*"" | sed -n 's/.*showinfo@\([A-Za-z0-9]*\).*/\1/p;s/.*blackframe@\([A-Za-z0-9]*\).*/\1/p')",
                     $"case \"$*\" in *-hwaccel*) sed \"s/TOKEN/$token/g\" '{hardwareLogPath}' >&2; cat '{hardwareFramesPath}'; {(hardwareHangs ? "sleep 20; " : string.Empty)}exit {hardwareExitCode} ;; esac",
+                    .. filteredLog is null ? Array.Empty<string>() : [$"case \"$*\" in *-bsf:v*) sed \"s/TOKEN/$token/g\" '{filteredLogPath}' >&2; cat '{filteredFramesPath}'; exit {filteredExitCode} ;; esac"],
                     $"sed \"s/TOKEN/$token/g\" '{logPath}' >&2",
                     $"cat '{framesPath}'",
                     .. hangs ? ["sleep 20"] : Array.Empty<string>(),

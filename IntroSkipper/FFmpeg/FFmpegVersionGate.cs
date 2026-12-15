@@ -36,7 +36,7 @@ internal sealed partial class FFmpegVersionGate(
 
     // Published under _lock, read concurrently by the support bundle endpoint.
     private volatile FFmpegCheckResult _checkResult = FFmpegCheckResult.NotRun;
-    private Task<bool>? _probeTask;
+    private Task<(bool Valid, FFmpegCheckResult Result)>? _probeTask;
     private volatile bool _succeeded;
 
     /// <summary>
@@ -50,21 +50,29 @@ internal sealed partial class FFmpegVersionGate(
     /// <param name="cancellationToken">Cancels this caller's wait only; the probe keeps running.</param>
     /// <returns><see langword="true"/> if the probe found a compatible ffmpeg; otherwise <see langword="false"/>.</returns>
     public async Task<bool> CheckAsync(CancellationToken cancellationToken)
+        => (await CheckWithResultAsync(cancellationToken).ConfigureAwait(false)).Valid;
+
+    /// <summary>
+    /// Returns the verdict and the immutable result snapshot from the same shared probe attempt.
+    /// </summary>
+    /// <param name="cancellationToken">Cancels this caller's wait only; the probe keeps running.</param>
+    /// <returns>The verdict and its matching support-bundle result.</returns>
+    public async Task<(bool Valid, FFmpegCheckResult Result)> CheckWithResultAsync(CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
 
         if (_succeeded)
         {
-            return true;
+            return (true, _checkResult);
         }
 
-        TaskCompletionSource<bool>? completion = null;
-        Task<bool> probeTask;
+        TaskCompletionSource<(bool Valid, FFmpegCheckResult Result)>? completion = null;
+        Task<(bool Valid, FFmpegCheckResult Result)> probeTask;
         lock (_lock)
         {
             if (_succeeded)
             {
-                return true;
+                return (true, _checkResult);
             }
 
             if (_probeTask is null)
@@ -84,23 +92,21 @@ internal sealed partial class FFmpegVersionGate(
         return await probeTask.WaitAsync(cancellationToken).ConfigureAwait(false);
     }
 
-    private async Task RunProbeAsync(TaskCompletionSource<bool> completion)
+    private async Task RunProbeAsync(TaskCompletionSource<(bool Valid, FFmpegCheckResult Result)> completion)
     {
         // WaitAsync bounds the attempt even when the probe ignores its token.
         using var lifetime = new CancellationTokenSource(_timeout);
         try
         {
             var (valid, checkResult) = await _probe(lifetime.Token).WaitAsync(lifetime.Token).ConfigureAwait(false);
+            var result = checkResult ?? new FFmpegCheckResult(valid ? "okay" : "chromaprint_not_supported", []);
 
             lock (_lock)
             {
-                if (checkResult is not null)
+                _checkResult = result;
+                if (checkResult is not null && !valid)
                 {
-                    _checkResult = checkResult;
-                    if (!valid)
-                    {
-                        WarningManager.SetFlag(PluginWarning.IncompatibleFFmpegBuild);
-                    }
+                    WarningManager.SetFlag(PluginWarning.IncompatibleFFmpegBuild);
                 }
 
                 if (valid)
@@ -108,7 +114,7 @@ internal sealed partial class FFmpegVersionGate(
                     _succeeded = true;
                 }
 
-                completion.SetResult(valid);
+                completion.SetResult((valid, result));
                 if (!valid)
                 {
                     _probeTask = null;
@@ -121,9 +127,10 @@ internal sealed partial class FFmpegVersionGate(
 
             lock (_lock)
             {
-                _checkResult = new FFmpegCheckResult("timed_out", []);
+                var result = new FFmpegCheckResult("timed_out", []);
+                _checkResult = result;
                 WarningManager.SetFlag(PluginWarning.IncompatibleFFmpegBuild);
-                completion.SetResult(false);
+                completion.SetResult((false, result));
                 _probeTask = null;
             }
         }

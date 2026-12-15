@@ -56,6 +56,8 @@ internal sealed partial class FFmpegService : IFFmpegService
     // metadata tags. The cap only stops a file whose tags run to megabytes from being buffered.
     private const long VideoCodecProbeMaximumBytes = 1L * 1024 * 1024;
 
+    private const long VersionProbeMaximumBytes = 4L * 1024 * 1024;
+
     // Warnings a subtitle extraction run may log before it is killed, so a stream that logs a
     // warning per packet cannot fill memory.
     private const long SubtitleLogMaximumBytes = 1024L * 1024;
@@ -75,6 +77,10 @@ internal sealed partial class FFmpegService : IFFmpegService
     // cores. On a well-formed stream the thread type never changes the decoded pixels.
     private static readonly string[] HevcKeyframeThreads = ["-thread_type", "slice"];
 
+    // Takes the Dolby Vision metadata (NAL type 62) out of an HEVC stream before the decoder. The
+    // keyframe scan's pixels come from the base layer, so they stay the same.
+    private static readonly string[] WithoutDolbyVisionMetadata = ["-bsf:v", "filter_units=remove_types=62"];
+
     // HEVC decoder errors of the wavefront path, which slice threads use: it trusts each slice
     // header's entry points, and a stream whose slice segments don't match them decodes as black
     // with exit 0. A slice-threaded scan that logs one is decoded again with frame threads
@@ -82,9 +88,8 @@ internal sealed partial class FFmpegService : IFFmpegService
     // them: healthy streams with dependent slices log it on every skipped frame.
     internal static readonly string[] SliceStructureErrors = ["entry_point_offset table is corrupted", "WPP ctb addresses are wrong", "Previous slice segment missing"];
 
-    // Generous: the probe is four fast ffmpeg info queries, each capped at 2 s of process-exit
-    // wait (see ProbeFFmpegVersionAsync), so ~8 s covers a healthy run, but the output drain
-    // is awaited before that cap applies.
+    // Generous: four ffmpeg info queries can be slow on cold or low-power systems. The outer
+    // gate bounds the whole check, while each process also has its own exit timeout.
     private static readonly TimeSpan DefaultVersionProbeTimeout = TimeSpan.FromMinutes(2);
 
     // Probed in order; the first unmet requirement decides the check status. The output of every
@@ -162,8 +167,12 @@ internal sealed partial class FFmpegService : IFFmpegService
     private static string FFmpegPath => Plugin.Instance?.FFmpegPath ?? "ffmpeg";
 
     /// <inheritdoc/>
-    public Task<bool> CheckFFmpegVersionAsync(CancellationToken cancellationToken = default)
-        => _versionGate.CheckAsync(cancellationToken);
+    public async Task<bool> CheckFFmpegVersionAsync(CancellationToken cancellationToken = default)
+        => (await CheckFFmpegVersionWithResultAsync(cancellationToken).ConfigureAwait(false)).Valid;
+
+    /// <inheritdoc/>
+    public Task<(bool Valid, FFmpegCheckResult Result)> CheckFFmpegVersionWithResultAsync(CancellationToken cancellationToken = default)
+        => _versionGate.CheckWithResultAsync(cancellationToken);
 
     /// <inheritdoc/>
     public FFmpegCheckResult GetCheckResult() => _versionGate.CheckResult;
@@ -175,13 +184,26 @@ internal sealed partial class FFmpegService : IFFmpegService
         {
             async Task<string> ProbeAsync(string arguments, string bundleName)
             {
-                var output = Encoding.UTF8.GetString(await GetOutputAsync(
-                    arguments.Split(' ', StringSplitOptions.RemoveEmptyEntries),
-                    infoQuery: true,
-                    timeout: 2000,
-                    cancellationToken).ConfigureAwait(false));
+                var capture = await _processRunner.RunCapturedAsync(
+                    FFmpegPath,
+                    ProcessArgs(arguments.Split(' ', StringSplitOptions.RemoveEmptyEntries), "warning", infoQuery: true),
+                    VersionProbeMaximumBytes,
+                    expectedStdoutBytes: 0,
+                    timeout: 15000,
+                    cancellationToken).ConfigureAwait(false);
+                var output = Encoding.UTF8.GetString(capture.Stdout.Span);
                 LogFfmpegOutput(_logger, arguments, output);
                 outputs.Add(new FFmpegCheckOutput(bundleName, output));
+                if (capture.Truncated)
+                {
+                    throw new InvalidDataException($"FFmpeg output for {arguments} exceeded {VersionProbeMaximumBytes} bytes");
+                }
+
+                if (capture.ExitCode != 0)
+                {
+                    throw new InvalidOperationException($"FFmpeg exited with code {capture.ExitCode} while running {arguments}");
+                }
+
                 return output;
             }
 
@@ -293,8 +315,30 @@ internal sealed partial class FFmpegService : IFFmpegService
         var hardwareInput = await HardwareDecodeInputAsync(episode, config, cancellationToken).ConfigureAwait(false);
         var codec = stream?.Codec;
         var showinfo = FilterInstance.Draw("showinfo");
-        var (pages, sliceStructureError) = await DecodeAsync(episode, hardwareInput, hardware => RunRawPagePipeAsync(Arguments(hardware))).ConfigureAwait(false);
-        if (sliceStructureError && WithoutSliceThreads(Arguments([])) is { } frameThreaded)
+        var software = Arguments([]);
+        KeyframePage[] pages;
+        bool sliceStructureError;
+        try
+        {
+            (pages, sliceStructureError) = await DecodeAsync(episode, hardwareInput, hardware => RunRawPagePipeAsync(Arguments(hardware))).ConfigureAwait(false);
+        }
+        catch (InvalidDataException ex) when (codec == "hevc")
+        {
+            // ffmpeg leaves the log context out of a message that follows another thread's unfinished
+            // line. The HEVC decoder logs such a line for Dolby Vision metadata it can't parse, and a
+            // showinfo header behind it can't be told from a line the file printed, so it is lost.
+            LogDolbyVisionRetried(_logger, episode.Path, episode.EpisodeId, ex.Message);
+            software = [.. WithoutDolbyVisionMetadata, .. software];
+            ((pages, sliceStructureError), var exitCode) = await RunRawPagePipeAsync(software).ConfigureAwait(false);
+            if (exitCode != 0 && pages.Length == 0)
+            {
+                // The run failed before its first frame, as when ffmpeg has no such filter. Its empty
+                // result must not be cached, so the first run's error stands.
+                throw;
+            }
+        }
+
+        if (sliceStructureError && WithoutSliceThreads(software) is { } frameThreaded)
         {
             LogSliceThreadsRetried(_logger, episode.Path, episode.EpisodeId);
             (pages, _) = (await RunRawPagePipeAsync(frameThreaded).ConfigureAwait(false)).Output;
@@ -1476,6 +1520,9 @@ internal sealed partial class FFmpegService : IFFmpegService
 
     [LoggerMessage(Level = LogLevel.Information, Message = "HEVC slice errors in \"{File}\" (id {Id}), decoding again with frame threads")]
     private static partial void LogSliceThreadsRetried(ILogger logger, string file, Guid id);
+
+    [LoggerMessage(Level = LogLevel.Information, Message = "Keyframe scan of \"{File}\" (id {Id}) failed ({Reason}), decoding again without Dolby Vision metadata")]
+    private static partial void LogDolbyVisionRetried(ILogger logger, string file, Guid id, string reason);
 
     [LoggerMessage(Level = LogLevel.Information, Message = "Hardware decode of \"{File}\" (id {Id}) exited with code {ExitCode}, decoding again in software")]
     private static partial void LogHardwareDecodeFailed(ILogger logger, string file, Guid id, int exitCode);
