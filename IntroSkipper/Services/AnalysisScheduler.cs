@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 using System.Threading.Channels;
+using IntroSkipper.FFmpeg;
 using IntroSkipper.Manager;
 using IntroSkipper.ScheduledTasks;
 using IntroSkipper.SegmentChanges;
@@ -351,13 +352,13 @@ public sealed partial class AnalysisScheduler(
         {
             var scan = _manualScans[0];
             _manualScans.RemoveAt(0);
-            return (new Pass(PassKind.ManualScan, scan.Key, cancellationToken => RunScanAsync(scan.Key, cancellationToken), scan.Completions, CancellationToken.None), null);
+            return (new Pass(PassKind.ManualScan, scan.Key, cancellationToken => RunScanAsync(scan.Key, cancellationToken), scan.Completions, null, CancellationToken.None), null);
         }
 
         if (_libraryRequest is { } library)
         {
             _libraryRequest = null;
-            return (new Pass(PassKind.Library, null, cancellationToken => _analyzer.AnalyzeItemsAsync(library.Progress, cancellationToken), [library.Completion], library.CancellationToken), null);
+            return (new Pass(PassKind.Library, null, cancellationToken => _analyzer.AnalyzeItemsAsync(library.Progress, cancellationToken), [library.Completion], null, library.CancellationToken), null);
         }
 
         if (_changedCompletion is not { } changed)
@@ -374,7 +375,7 @@ public sealed partial class AnalysisScheduler(
         var itemIds = _changedItems.ToHashSet();
         _changedItems.Clear();
         _changedCompletion = null;
-        return (new Pass(PassKind.ChangedItems, null, cancellationToken => _analyzer.AnalyzeItemsAsync(NoProgress, cancellationToken, itemIds), [changed], CancellationToken.None), null);
+        return (new Pass(PassKind.ChangedItems, null, cancellationToken => _analyzer.AnalyzeItemsAsync(NoProgress, cancellationToken, itemIds), [changed], itemIds, CancellationToken.None), null);
     }
 
     // Waits for a request, or until the pending changed items are due, whichever is first.
@@ -426,6 +427,8 @@ public sealed partial class AnalysisScheduler(
             failure = ex;
         }
 
+        var retryChangedItems = pass.ChangedItemIds is not null && failure is FFmpegCapabilityCheckInconclusiveException;
+
         // The pass is over before its handles complete, so whoever awaits one sees the
         // queue idle, and a manual scan's result is recorded first, so a poll that finds
         // the scan gone reads this pass's outcome. A cancelled pass leaves the record
@@ -433,6 +436,13 @@ public sealed partial class AnalysisScheduler(
         lock (_lock)
         {
             _running = null;
+            if (retryChangedItems && !_stopped)
+            {
+                _changedItems.UnionWith(pass.ChangedItemIds!);
+                _changedCompletion ??= NewCompletion();
+                _lastChange = _timeProvider.GetUtcNow();
+            }
+
             if (pass.ScanKey is { } key && outcome is not PassOutcome.Cancelled)
             {
                 if (outcome is PassOutcome.Failed)
@@ -480,8 +490,14 @@ public sealed partial class AnalysisScheduler(
         }
 
         var itemIds = season.Episodes.Select(episode => episode.EpisodeId).ToHashSet();
+        var (ffmpegValid, ffmpegCheck) = await _analyzer.CheckFFmpegCapabilityAsync(cancellationToken).ConfigureAwait(false);
+        if (!ffmpegValid && ffmpegCheck.IsInconclusive)
+        {
+            throw new FFmpegCapabilityCheckInconclusiveException(ffmpegCheck.Status);
+        }
+
         await _eraser.EraseItemsAsync(itemIds, eraseCache: true, eraseTombstones: true, cancellationToken: cancellationToken).ConfigureAwait(false);
-        await _analyzer.AnalyzeItemsAsync(NoProgress, cancellationToken, itemIds, manualScan: true).ConfigureAwait(false);
+        await _analyzer.AnalyzeItemsAsync(NoProgress, cancellationToken, itemIds, manualScan: true, precheckedFfmpegCheck: (ffmpegValid, ffmpegCheck)).ConfigureAwait(false);
     }
 
     [LoggerMessage(Level = LogLevel.Information, Message = "Starting analysis pass: {Kind}")]
@@ -510,6 +526,7 @@ public sealed partial class AnalysisScheduler(
         Guid? ScanKey,
         Func<CancellationToken, Task> Run,
         List<TaskCompletionSource> Completions,
+        HashSet<Guid>? ChangedItemIds,
         CancellationToken CancellationToken);
 }
 
