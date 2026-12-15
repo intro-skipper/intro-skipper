@@ -348,11 +348,9 @@ internal sealed partial class FFmpegService : IFFmpegService
     }
 
     // The input of a keyframe-only decode of path from start, for a file whose mapped video
-    // stream (the one ffmpeg decodes, GetVideoStreamAsync) has the given codec. Timestamp-preserving
-    // scans retain source keyframe times; start_at_zero makes those times match Jellyfin's media clock.
-    private static string[] KeyframeInput(string? codec, double start, string path, bool preserveTimestamps = false) =>
+    // stream (the one ffmpeg decodes, GetVideoStreamAsync) has the given codec.
+    private static string[] KeyframeInput(string? codec, double start, string path) =>
     [
-        .. preserveTimestamps ? ["-copyts", "-start_at_zero"] : Array.Empty<string>(),
         "-skip_frame", "nokey",
         .. codec == "hevc" ? HevcKeyframeThreads : [],
         "-ss", start.ToString(CultureInfo.InvariantCulture),
@@ -473,32 +471,50 @@ internal sealed partial class FFmpegService : IFFmpegService
     /// <inheritdoc/>
     public async Task<double[]> DetectKeyFramesAsync(QueuedEpisode episode, TimeRange range, AnalysisMode mode, PluginConfiguration config, CancellationToken cancellationToken = default)
     {
-        // Preserve source timestamps so adding the seek position cannot accumulate stream-time-base
-        // rounding. The output limit must use that same zero-based media timestamp domain.
+        // Keep FFmpeg's timestamp discontinuity correction enabled. Seek at a whole second
+        // representable in stream ticks, then add that exact offset to the decoded PTS.
         var showinfo = FilterInstance.Draw("showinfo");
-        var keyframes = await RunCachedScanAsync(
-            episode,
-            mode,
-            CacheEntryType.Keyframe,
-            range.Start,
-            range.End,
-            config,
-            async () =>
+        var seek = Math.Max(0, Math.Floor(range.Start));
+        while (true)
+        {
+            long unalignedNumerator = 0;
+            try
             {
-                var codec = (await GetVideoStreamAsync(episode, cancellationToken).ConfigureAwait(false))?.Codec;
-                return
-                [
-                    .. KeyframeInput(codec, range.Start, episode.Path, preserveTimestamps: true),
-                    "-to", range.End.ToString(CultureInfo.InvariantCulture),
-                    "-an", "-dn", "-sn",
-                    "-vf", KeyframeFilters(codec, showinfo.Name),
-                    "-f", "null", "-",
-                ];
-            },
-            hardwareDecodable: false,
-            raw => FFmpegOutputParser.ParseKeyFrames(raw, showinfo, _logger),
-            cancellationToken).ConfigureAwait(false);
-        return [.. keyframes.Where(time => time >= range.Start && time <= range.End)];
+                var keyframes = await RunCachedScanAsync(
+                    episode,
+                    mode,
+                    CacheEntryType.Keyframe,
+                    range.Start,
+                    range.End,
+                    config,
+                    async () =>
+                    {
+                        var codec = (await GetVideoStreamAsync(episode, cancellationToken).ConfigureAwait(false))?.Codec;
+                        return
+                        [
+                            .. KeyframeInput(codec, seek, episode.Path),
+                            "-to", (range.End - seek).ToString(CultureInfo.InvariantCulture),
+                            "-an", "-dn", "-sn",
+                            "-vf", KeyframeFilters(codec, showinfo.Name),
+                            "-f", "null", "-",
+                        ];
+                    },
+                    hardwareDecodable: false,
+                    raw =>
+                    {
+                        var frames = FFmpegOutputParser.ParseKeyFrames(raw, showinfo, seek, out unalignedNumerator, _logger);
+                        return unalignedNumerator == 0 ? frames : throw new InvalidDataException("The seek is not aligned to the stream time base.");
+                    },
+                    cancellationToken).ConfigureAwait(false);
+                return [.. keyframes.Where(time => time >= range.Start && time <= range.End)];
+            }
+            catch (InvalidDataException) when (unalignedNumerator != 0)
+            {
+                // No result was cached. Repeat with a seek exactly representable in the
+                // stream's time base, including zero for unusually large numerators.
+                seek = Math.Floor(seek / unalignedNumerator) * unalignedNumerator;
+            }
+        }
     }
 
     // A scan whose arguments need no probe of the file.

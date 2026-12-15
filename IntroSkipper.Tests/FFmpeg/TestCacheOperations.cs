@@ -33,6 +33,24 @@ public sealed class TestCacheOperations
 {
     private const string MostChannelsStreamCacheVariant = "policy=most-channels";
 
+    [Fact]
+    public void KeyframeCache_RejectsUnversionedAndPreviousRowsOnlyForKeyframes()
+    {
+        using var scope = new CachingPluginScope();
+        var itemId = Guid.NewGuid();
+        var oldHash = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(
+            System.Text.Encoding.UTF8.GetBytes($"cache|v3|{CacheEntryType.Keyframe}")), 0, 8);
+        var data = DetectionCacheService.CompressBrotli(new double[] { 10 });
+        scope.CacheDatabase.Upsert(itemId, AnalysisMode.Introduction, CacheEntryType.Keyframe, 0, 30, data, string.Empty);
+        Assert.False(scope.CacheService.TryRead(itemId, AnalysisMode.Introduction, CacheEntryType.Keyframe, 0, 30, scope.Config, out double[] _));
+
+        scope.CacheDatabase.Upsert(itemId, AnalysisMode.Introduction, CacheEntryType.Keyframe, 0, 30, data, oldHash);
+        Assert.False(scope.CacheService.TryRead(itemId, AnalysisMode.Introduction, CacheEntryType.Keyframe, 0, 30, scope.Config, out double[] _));
+
+        scope.CacheDatabase.Upsert(itemId, AnalysisMode.Introduction, CacheEntryType.Silence, 0, 30, DetectionCacheService.CompressBrotli(new TimeRange[] { new(1, 2) }), string.Empty);
+        Assert.True(scope.CacheService.TryRead(itemId, AnalysisMode.Introduction, CacheEntryType.Silence, 0, 30, scope.Config, out TimeRange[] _));
+    }
+
     [Theory]
     [InlineData(AnalysisMode.Introduction)]
     [InlineData(AnalysisMode.Credits)]

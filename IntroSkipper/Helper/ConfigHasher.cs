@@ -349,9 +349,9 @@ internal static class ConfigHasher
             CacheEntryType.BlackInterval => Invariant(
                 $"cache|v3|{type}|{mode}|blackdetect=v1|threshold={config.BlackFrameThreshold}|bfmin={config.BlackFrameMinimumPercentage}|duration={BlackInterval.MinimumDetectionDuration}"),
 
-            // v2: VP9 keyframe listings select packet keyframes. v3: keyframe times use the
-            // preserved media clock, not a seek-relative timestamp plus the requested start.
-            CacheEntryType.Keyframe => $"cache|v3|{type}",
+            // v2: VP9 keyframe listings select packet keyframes. v3: source timestamps.
+            // v4: discontinuity-corrected timestamps from integer PTS on an aligned seek.
+            CacheEntryType.Keyframe => $"cache|v4|{type}",
 
             // Every fact of a page is cached, and the threshold decides its black percentage. v2: the
             // page holds its time and black percentage directly; a v1 row would read back as zeros.

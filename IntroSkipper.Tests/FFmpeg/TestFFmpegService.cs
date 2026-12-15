@@ -24,6 +24,29 @@ namespace IntroSkipper.Tests;
 
 public class TestFFmpegService
 {
+    [Fact]
+    public void ParseKeyFrames_UsesIntegerPtsAndRoundsUpToTheNextTick()
+    {
+        var filter = new FilterInstance("showinfo@token");
+        const string Log = "[showinfo@token @ 0x1] config in time_base: 1/96000, frame_rate: 25/1\n"
+            + "[showinfo@token @ 0x1] n: 0 pts: 8900888 pts_time:92.717583 fmt:yuv420p\n";
+        var frames = FFmpegOutputParser.ParseKeyFrames(Log, filter, 4, out var unaligned);
+        Assert.Equal(0, unaligned);
+        Assert.Equal([96.7175834], frames);
+    }
+
+    [Fact]
+    public void ParseKeyFrames_RequestsAlignedSeekForCoarseTimeBase()
+    {
+        var filter = new FilterInstance("showinfo@token");
+        const string Log = "[showinfo@token @ 0x1] config in time_base: 1001/24000, frame_rate: 24000/1001\n"
+            + "[showinfo@token @ 0x1] n: 0 pts: 1 pts_time:0.041708 fmt:yuv420p\n";
+        Assert.Empty(FFmpegOutputParser.ParseKeyFrames(Log, filter, 4, out var unaligned));
+        Assert.Equal(1001, unaligned);
+        Assert.Equal([0.0417084], FFmpegOutputParser.ParseKeyFrames(Log, filter, 0, out unaligned));
+        Assert.Equal(0, unaligned);
+    }
+
     [Theory]
     [InlineData(0, Timeout.Infinite)]
     [InlineData(-5, Timeout.Infinite)]
@@ -506,6 +529,47 @@ public class TestFFmpegService
         // report the first one as 5.000009. The start also exceeds this window's duration, so the
         // output cutoff must use the absolute media timestamp (6.5), not the elapsed duration.
         Assert.Equal([5, 6], keyframes);
+    }
+
+    [FactSkipFFmpegTests]
+    public async Task DetectKeyFramesAsync_CorrectsTransportStreamDiscontinuities()
+    {
+        var first = DatabaseTestHelpers.CreateTempDbPath(Guid.NewGuid().ToString("N") + ".ts");
+        var second = first + ".second.ts";
+        var joined = first + ".joined.ts";
+        try
+        {
+            var runner = new FFmpegProcessRunner(NullLogger.Instance);
+            foreach (var (path, offset) in new[] { (first, "0"), (second, "30") })
+            {
+                await runner.RunAsync("ffmpeg",
+                [
+                    "-y", "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=64x48:rate=2:duration=3",
+                    "-c:v", "mpeg2video", "-g", "2", "-bf", "0", "-muxdelay", "0",
+                    "-mpegts_copyts", "1", "-output_ts_offset", offset, path,
+                ]);
+            }
+
+            using (var output = File.Create(joined))
+            {
+                foreach (var path in new[] { first, second })
+                {
+                    using var input = File.OpenRead(path);
+                    await input.CopyToAsync(output);
+                }
+            }
+
+            var frames = await CreateFFmpegService().DetectKeyFramesAsync(
+                new QueuedEpisode { EpisodeId = Guid.NewGuid(), Path = joined },
+                new(1.234567, 5.5), AnalysisMode.Introduction, new PluginConfiguration());
+            Assert.Equal([2, 3, 4, 5], frames);
+        }
+        finally
+        {
+            File.Delete(first);
+            File.Delete(second);
+            File.Delete(joined);
+        }
     }
 
     /// <summary>

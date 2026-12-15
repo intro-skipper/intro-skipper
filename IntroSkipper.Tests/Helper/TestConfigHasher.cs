@@ -120,7 +120,8 @@ public sealed class TestConfigHasher
         Case("BlackInterval cache differs from BlackFrame", Cache(threshold32, CacheEntryType.BlackFrame, AnalysisMode.Credits), Cache(threshold32, CacheEntryType.BlackInterval, AnalysisMode.Credits), false);
         Case("Credits BlackFrame cache invalidates pre-keyframe-filter rows", Cache(defaults, CacheEntryType.BlackFrame, AnalysisMode.Credits), "3C80558124EB7712", false);
         Case("Keyframe cache invalidates seek-rebased timestamps", Cache(defaults, CacheEntryType.Keyframe, AnalysisMode.Introduction), "D3911E416274BAE9", false);
-        Case("Keyframe cache timestamp version is pinned", Cache(defaults, CacheEntryType.Keyframe, AnalysisMode.Introduction), "DDD4F3C7A476C6B2", true);
+        Case("Keyframe cache invalidates source-clock timestamps", Cache(defaults, CacheEntryType.Keyframe, AnalysisMode.Introduction), "DDD4F3C7A476C6B2", false);
+        Case("Keyframe cache timestamp version is pinned", Cache(defaults, CacheEntryType.Keyframe, AnalysisMode.Introduction), "FEA26D86B4A5C9A8", true);
         Case("Keyframe cache remains mode independent", Cache(defaults, CacheEntryType.Keyframe, AnalysisMode.Introduction), Cache(defaults, CacheEntryType.Keyframe, AnalysisMode.Credits), true);
         Case("KeyframePage cache changes with threshold", Cache(threshold32, CacheEntryType.KeyframePage, AnalysisMode.Credits), Cache(threshold64, CacheEntryType.KeyframePage, AnalysisMode.Credits), false);
         Case("KeyframePage cache hash is unchanged", Cache(defaults, CacheEntryType.KeyframePage, AnalysisMode.Credits), "96373D9751D88252", true);

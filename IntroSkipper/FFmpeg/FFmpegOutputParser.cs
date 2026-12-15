@@ -71,10 +71,13 @@ internal static partial class FFmpegOutputParser
         return [.. silenceRanges];
     }
 
-    // Reads the keyframe times a showinfo@token instance lists, each line from its log context on.
-    internal static double[] ParseKeyFrames(string raw, FilterInstance showinfo, ILogger? logger = null)
+    // Read integer PTS rather than pts_time, whose printed precision can lose source ticks.
+    internal static double[] ParseKeyFrames(string raw, FilterInstance showinfo, double seekSeconds, out long unalignedNumerator, ILogger? logger = null)
     {
         var keyframes = new List<double>();
+        unalignedNumerator = 0;
+        long numerator = 0;
+        long denominator = 0;
 
         foreach (var line in raw.Split('\n', StringSplitOptions.RemoveEmptyEntries))
         {
@@ -83,26 +86,58 @@ internal static partial class FFmpegOutputParser
                 continue;
             }
 
-            var ptsIndex = message.IndexOf("pts_time:", StringComparison.OrdinalIgnoreCase);
-            if (ptsIndex == -1)
+            if (KeyframeTimeBaseRegex().Match(message) is { Success: true } timeBase)
+            {
+                numerator = long.Parse(timeBase.Groups["num"].Value, CultureInfo.InvariantCulture);
+                denominator = long.Parse(timeBase.Groups["den"].Value, CultureInfo.InvariantCulture);
+                // FFmpeg rounds the input seek offset to stream ticks. Seek on an integral
+                // multiple of the time-base numerator so the offset is exactly representable.
+                if (seekSeconds % numerator != 0)
+                {
+                    unalignedNumerator = numerator;
+                    return [];
+                }
+
+                continue;
+            }
+
+            var frame = KeyframePtsRegex().Match(message);
+            if (!frame.Success)
             {
                 continue;
             }
 
-            var ptsTimeStr = message[(ptsIndex + 9)..].Split(' ', 2)[0];
+            var ptsText = frame.Groups["pts"].Value;
+            if (denominator == 0 || !long.TryParse(ptsText, CultureInfo.InvariantCulture, out var pts))
+            {
+                if (logger is not null)
+                {
+                    LogFailedToParseTimestamp(logger, ptsText, line);
+                }
 
-            if (double.TryParse(ptsTimeStr, CultureInfo.InvariantCulture, out var timestamp))
-            {
-                keyframes.Add(timestamp);
+                continue;
             }
-            else if (logger is not null)
+
+            // Snap boundaries must be at or after the source frame, even when its PTS
+            // falls between two .NET ticks.
+            var scaled = (Int128)pts * numerator * TimeSpan.TicksPerSecond;
+            var ticks = scaled / denominator;
+            if (scaled % denominator > 0)
             {
-                LogFailedToParseTimestamp(logger, ptsTimeStr, line);
+                ticks++;
             }
+
+            keyframes.Add(((double)ticks / TimeSpan.TicksPerSecond) + seekSeconds);
         }
 
         return [.. keyframes];
     }
+
+    [GeneratedRegex(@"config in time_base: (?<num>[1-9]\d*)/(?<den>[1-9]\d*)")]
+    private static partial Regex KeyframeTimeBaseRegex();
+
+    [GeneratedRegex(@"\bpts:\s*(?<pts>\S+)\s+pts_time:")]
+    private static partial Regex KeyframePtsRegex();
 
     // Reads the frames a blackframe@token instance reports, each line from its log context on.
     internal static BlackFrame[] ParseBlackFrames(string raw, FilterInstance blackframe)
