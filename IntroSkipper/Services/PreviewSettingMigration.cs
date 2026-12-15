@@ -50,11 +50,12 @@ public sealed class PreviewSettingMigration(
             }
 
             var resolution = _seasonResolver.ResolveLibrary(includeExcluded: true, stoppingToken, includePluginDisabled: true, countUnresolvedItems: true);
-            if (resolution.Failures > 0)
+            var failureCount = resolution.Failures;
+            if (failureCount > 0)
             {
                 _logger.LogWarning(
                     "Could not migrate the legacy post-credits preview choice for every library; {FailureCount} library, series or item resolutions failed. The migration will retry at the next server start.",
-                    resolution.Failures);
+                    failureCount);
                 return;
             }
 
