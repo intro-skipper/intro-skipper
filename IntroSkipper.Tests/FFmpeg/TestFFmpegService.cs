@@ -30,21 +30,26 @@ public class TestFFmpegService
         var filter = new FilterInstance("showinfo@token");
         const string Log = "[showinfo@token @ 0x1] config in time_base: 1/96000, frame_rate: 25/1\n"
             + "[showinfo@token @ 0x1] n: 0 pts: 8900888 pts_time:92.717583 fmt:yuv420p\n";
-        var frames = FFmpegOutputParser.ParseKeyFrames(Log, filter, 4, out var unaligned, out _);
-        Assert.Equal(0, unaligned);
+        var frames = FFmpegOutputParser.ParseKeyFrames(Log, filter, 4, 0);
         Assert.Equal([96.7175834], frames);
     }
 
     [Fact]
-    public void ParseKeyFrames_RequestsAlignedSeekForCoarseTimeBase()
+    public void ParseKeyFrames_ReconstructsTimestampForCoarseTimeBase()
     {
         var filter = new FilterInstance("showinfo@token");
         const string Log = "[showinfo@token @ 0x1] config in time_base: 1001/24000, frame_rate: 24000/1001\n"
-            + "[showinfo@token @ 0x1] n: 0 pts: 1 pts_time:0.041708 fmt:yuv420p\n";
-        var alignedSeek = FFmpegService.AlignKeyframeSeek(600, 1001, 24000);
-        Assert.Equal(599.974375, alignedSeek);
-        Assert.Equal([alignedSeek + 0.0417084], FFmpegOutputParser.ParseKeyFrames(Log, filter, alignedSeek, out var unaligned, out _));
-        Assert.Equal(0, unaligned);
+            + "[showinfo@token @ 0x1] n: 0 pts: 0 pts_time:0 fmt:yuv420p\n";
+        Assert.Equal([600.0160834], FFmpegOutputParser.ParseKeyFrames(Log, filter, 600, 0));
+    }
+
+    [Fact]
+    public void ParseKeyFrames_ReconstructsTimestampWithOffGridFormatStartTime()
+    {
+        var filter = new FilterInstance("showinfo@token");
+        const string Log = "[showinfo@token @ 0x1] config in time_base: 1/1000, frame_rate: 25/1\n"
+            + "[showinfo@token @ 0x1] n: 0 pts: 0 pts_time:0 fmt:yuv420p\n";
+        Assert.Equal([2.0005], FFmpegOutputParser.ParseKeyFrames(Log, filter, 2, 500));
     }
 
     [Fact]
@@ -52,14 +57,7 @@ public class TestFFmpegService
     {
         var filter = new FilterInstance("showinfo@token");
         const string Log = "[showinfo@token @ 0x1] n: 0 pts: 8900888 pts_time:92.717583 fmt:yuv420p\n";
-        Assert.Throws<InvalidDataException>(() => FFmpegOutputParser.ParseKeyFrames(Log, filter, 0, out _, out _));
-    }
-
-    [Fact]
-    public void AlignKeyframeSeek_UsesNearbyMicrosecondAndStreamTickBoundary()
-    {
-        Assert.Equal(599.974375, FFmpegService.AlignKeyframeSeek(600, 1001, 24000));
-        Assert.Equal(3.878875, FFmpegService.AlignKeyframeSeek(4, 1001, 24000));
+        Assert.Throws<InvalidDataException>(() => FFmpegOutputParser.ParseKeyFrames(Log, filter, 0, 0));
     }
 
     [Theory]
@@ -544,6 +542,40 @@ public class TestFFmpegService
         // report the first one as 5.000009. The start also exceeds this window's duration, so the
         // output cutoff must use the absolute media timestamp (6.5), not the elapsed duration.
         Assert.Equal([5, 6], keyframes);
+    }
+
+    /// <summary>
+    /// The container begins half a video tick before its first video frame. Restoring only the
+    /// whole-second seek would place that frame half a millisecond early.
+    /// </summary>
+    [FactSkipFFmpegTests]
+    public async Task DetectKeyFramesAsync_ReconstructsAnOffGridContainerStartTime()
+    {
+        var path = DatabaseTestHelpers.CreateTempDbPath(Guid.NewGuid().ToString("N") + "-off-grid.mov");
+        try
+        {
+            await new FFmpegProcessRunner(NullLogger.Instance).RunAsync("ffmpeg",
+            [
+                "-hide_banner", "-loglevel", "error",
+                "-f", "lavfi", "-i", "testsrc2=size=64x48:rate=25:duration=3",
+                "-f", "lavfi", "-i", "sine=sample_rate=48000:duration=3",
+                "-filter_complex", "[0:v]settb=1/1000,setpts=PTS+1[v];[1:a]asetpts=PTS+24[a]",
+                "-map", "[v]", "-map", "[a]", "-c:v", "libx264", "-g", "25", "-bf", "0",
+                "-enc_time_base:v", "1/1000", "-fps_mode:v", "passthrough", "-video_track_timescale", "1000",
+                "-movie_timescale", "2000", "-c:a", "pcm_s16le", "-copyts", "-avoid_negative_ts", "disabled",
+                "-use_editlist", "1", "-y", path,
+            ]);
+
+            var keyframes = await CreateFFmpegService().DetectKeyFramesAsync(
+                new QueuedEpisode { EpisodeId = Guid.NewGuid(), Path = path },
+                new(2, 3.1), AnalysisMode.Introduction, new PluginConfiguration());
+
+            Assert.Equal([2.0005], keyframes);
+        }
+        finally
+        {
+            File.Delete(path);
+        }
     }
 
     [FactSkipFFmpegTests]

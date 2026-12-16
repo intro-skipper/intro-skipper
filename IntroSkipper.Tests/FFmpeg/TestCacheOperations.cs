@@ -39,7 +39,7 @@ public sealed class TestCacheOperations
         using var scope = new CachingPluginScope();
         var itemId = Guid.NewGuid();
         var oldHash = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(
-            System.Text.Encoding.UTF8.GetBytes($"cache|v3|{CacheEntryType.Keyframe}")), 0, 8);
+            System.Text.Encoding.UTF8.GetBytes($"cache|v4|{CacheEntryType.Keyframe}")), 0, 8);
         var data = DetectionCacheService.CompressBrotli(new double[] { 10 });
         scope.CacheDatabase.Upsert(itemId, AnalysisMode.Introduction, CacheEntryType.Keyframe, 0, 30, data, string.Empty);
         Assert.False(scope.CacheService.TryRead(itemId, AnalysisMode.Introduction, CacheEntryType.Keyframe, 0, 30, scope.Config, out double[] _));
@@ -105,11 +105,11 @@ public sealed class TestCacheOperations
     }
 
     [Fact]
-    public async Task DetectKeyFramesAsync_RealignsCoarseTimeBaseWithoutRescanningFromStart()
+    public async Task DetectKeyFramesAsync_ReconstructsCoarseTimeBaseWithoutRescanning()
     {
         using var scope = new CachingPluginScope();
         using var ffmpeg = new FakeFfmpegScript(
-            "[showinfo@TOKEN @ 0x1] config in time_base: 1001/24000, frame_rate: 24000/1001\n[showinfo@TOKEN @ 0x1] n: 0 pts: 1 pts_time:0.041708 fmt:yuv420p\n",
+            "[showinfo@TOKEN @ 0x1] config in time_base: 1001/24000, frame_rate: 24000/1001\n[showinfo@TOKEN @ 0x1] n: 0 pts: 0 pts_time:0 fmt:yuv420p\n",
             [],
             exactShowinfoToken: true);
         var episode = new QueuedEpisode { EpisodeId = Guid.NewGuid(), Path = "/missing.mkv" };
@@ -120,10 +120,8 @@ public sealed class TestCacheOperations
 
         Assert.True(frames.SequenceEqual([600.0160834]), string.Join(Environment.NewLine, logger.Processes));
         var scans = logger.Processes.Where(process => process.Contains("-skip_frame", StringComparison.Ordinal)).ToArray();
-        Assert.Equal(2, scans.Length);
+        Assert.Single(scans);
         Assert.Contains("-ss 600", scans[0], StringComparison.Ordinal);
-        Assert.Contains("-ss 599.974375", scans[1], StringComparison.Ordinal);
-        Assert.DoesNotContain("-ss 0", scans[1], StringComparison.Ordinal);
     }
 
     [Fact]
@@ -1015,7 +1013,7 @@ public sealed class TestCacheOperations
     {
         var encoding = new EncodingOptions { HardwareDecodingCodecs = ticked.Split(','), EnableDecodingColorDepth10Hevc = tenBitHevc };
 
-        Assert.Equal(hardware, FFmpegService.DecodesOnHardware(encoding, codec is null ? null : new(codec, pixelFormat, null)));
+        Assert.Equal(hardware, FFmpegService.DecodesOnHardware(encoding, codec is null ? null : new(codec, pixelFormat, null, 0)));
     }
 
     /// <summary>

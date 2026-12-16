@@ -76,15 +76,14 @@ internal static partial class FFmpegOutputParser
         string raw,
         FilterInstance showinfo,
         double seekSeconds,
-        out long unalignedNumerator,
-        out long unalignedDenominator,
+        long formatStartTimeMicroseconds,
         ILogger? logger = null)
     {
         var keyframes = new List<double>();
-        unalignedNumerator = 0;
-        unalignedDenominator = 0;
         long numerator = 0;
         long denominator = 0;
+        var seekMicroseconds = checked((long)Math.Round(seekSeconds * 1_000_000, MidpointRounding.AwayFromZero));
+        var inputTimestampMicroseconds = checked(seekMicroseconds + formatStartTimeMicroseconds);
 
         foreach (var line in raw.Split('\n', StringSplitOptions.RemoveEmptyEntries))
         {
@@ -97,17 +96,6 @@ internal static partial class FFmpegOutputParser
             {
                 numerator = long.Parse(timeBase.Groups["num"].Value, CultureInfo.InvariantCulture);
                 denominator = long.Parse(timeBase.Groups["den"].Value, CultureInfo.InvariantCulture);
-                // FFmpeg parses -ss in microseconds and then rescales it to stream ticks.
-                // Both conversions must be exact to reconstruct the source timestamp.
-                var seekMicroseconds = (decimal)seekSeconds * 1_000_000;
-                if (seekMicroseconds != decimal.Truncate(seekMicroseconds)
-                    || (seekMicroseconds * denominator) % (numerator * 1_000_000m) != 0)
-                {
-                    unalignedNumerator = numerator;
-                    unalignedDenominator = denominator;
-                    return [];
-                }
-
                 continue;
             }
 
@@ -133,23 +121,50 @@ internal static partial class FFmpegOutputParser
                 continue;
             }
 
-            // Snap boundaries must be at or after the source frame, even when its PTS
-            // falls between two .NET ticks.
-            var scaled = (Int128)pts * numerator * TimeSpan.TicksPerSecond;
-            var ticks = scaled / denominator;
-            if (scaled % denominator > 0)
+            // ffmpeg subtracts the seek plus the format start time from input PTS,
+            // rescaling that offset to stream ticks with nearest rounding. Restore the
+            // same offset, then move back to the format's zero-based media clock.
+            var restoredPts = (Int128)pts + RescaleMicrosecondsToStreamTicks(inputTimestampMicroseconds, numerator, denominator);
+            var scaled = restoredPts;
+            scaled *= numerator;
+            scaled *= TimeSpan.TicksPerSecond;
+            scaled *= 1_000_000;
+            var formatStartTicks = (Int128)formatStartTimeMicroseconds;
+            formatStartTicks *= TimeSpan.TicksPerSecond;
+            formatStartTicks *= denominator;
+            scaled -= formatStartTicks;
+            var divisor = (Int128)denominator * 1_000_000;
+            var ticks = scaled / divisor;
+            if (scaled % divisor > 0)
             {
                 ticks++;
             }
 
-            keyframes.Add(((double)ticks / TimeSpan.TicksPerSecond) + seekSeconds);
+            keyframes.Add((double)ticks / TimeSpan.TicksPerSecond);
         }
 
         return [.. keyframes];
     }
 
+    private static Int128 RescaleMicrosecondsToStreamTicks(long microseconds, long numerator, long denominator)
+    {
+        var dividend = (Int128)microseconds * denominator;
+        var divisor = (Int128)numerator * 1_000_000;
+        var ticks = dividend / divisor;
+        var remainder = dividend % divisor;
+        if ((remainder < 0 ? -remainder : remainder) * 2 >= divisor)
+        {
+            ticks += dividend < 0 ? -1 : 1;
+        }
+
+        return ticks;
+    }
+
     [GeneratedRegex(@"config in time_base: (?<num>[1-9]\d*)/(?<den>[1-9]\d*)")]
     private static partial Regex KeyframeTimeBaseRegex();
+
+    [GeneratedRegex(@"\bstart: (?<seconds>-?(?:\d+(?:\.\d*)?|\.\d+))")]
+    private static partial Regex InputStartTimeRegex();
 
     [GeneratedRegex(@"\bpts:\s*(?<pts>\S+)\s+pts_time:")]
     private static partial Regex KeyframePtsRegex();
@@ -317,9 +332,17 @@ internal static partial class FFmpegOutputParser
     {
         var inputs = new Dictionary<string, Match>(StringComparer.Ordinal);
         var inBlock = false;
+        long formatStartTimeMicroseconds = 0;
         foreach (var line in raw.Split('\n'))
         {
             var text = line.TrimEnd('\r');
+            if (text.StartsWith("  Duration:", StringComparison.Ordinal)
+                && InputStartTimeRegex().Match(text) is { Success: true } startTime
+                && decimal.TryParse(startTime.Groups["seconds"].Value, NumberStyles.Float, CultureInfo.InvariantCulture, out var seconds))
+            {
+                formatStartTimeMicroseconds = checked((long)decimal.Round(seconds * 1_000_000, 0, MidpointRounding.AwayFromZero));
+            }
+
             if (!inBlock)
             {
                 inBlock = text == "Stream mapping:";
@@ -339,7 +362,7 @@ internal static partial class FFmpegOutputParser
             if (_mappedStreamRegex.Match(text) is { Success: true } match)
             {
                 var input = inputs.GetValueOrDefault(match.Groups["stream"].Value);
-                return new(match.Groups["codec"].Value, input?.Groups["format"].Value, input?.Groups["profile"].Value);
+                return new(match.Groups["codec"].Value, input?.Groups["format"].Value, input?.Groups["profile"].Value, formatStartTimeMicroseconds);
             }
         }
 
@@ -534,5 +557,6 @@ internal static partial class FFmpegOutputParser
     /// <param name="Codec">The codec name, such as <c>hevc</c>.</param>
     /// <param name="PixelFormat">The pixel format the input dump gives it, such as <c>yuv420p10le</c>, or <see langword="null"/> when the dump gives none.</param>
     /// <param name="Profile">The parenthesized text after the codec in the input dump, the profile and any container tag, such as <c>(Main 10) (hvc1 / 0x31637668)</c>, or <see langword="null"/> when the dump does not list the stream.</param>
-    internal sealed record VideoStream(string Codec, string? PixelFormat, string? Profile);
+    /// <param name="FormatStartTimeMicroseconds">The format start time from the input dump, in microseconds.</param>
+    internal sealed record VideoStream(string Codec, string? PixelFormat, string? Profile, long FormatStartTimeMicroseconds);
 }
