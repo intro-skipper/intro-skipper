@@ -116,6 +116,20 @@ public sealed class TestQueueVerifier
     }
 
     [Fact]
+    public void Recheck_ReopensAKeyframeSnappedCreditsRecordFromThePreviousTimestampVersion()
+    {
+        var config = Keep();
+        var hashes = new Season().Hashes(config, AnalysisMode.Credits);
+        var previousTimestampVersion = new AnalysisRecord("7EF68040EE4E4EC7", null, hashes.KeepHash);
+
+        var withoutRecheck = new Season().Verify(config, AnalysisMode.Credits, previousTimestampVersion);
+        var rechecked = new Season(Request: "r1").Verify(config, AnalysisMode.Credits, previousTimestampVersion);
+
+        Assert.Equal(EpisodeState.Analyzed, withoutRecheck.Episode.GetAnalyzed(AnalysisMode.Credits));
+        Assert.Equal(EpisodeState.NotAnalyzed, rechecked.Episode.GetAnalyzed(AnalysisMode.Credits));
+    }
+
+    [Fact]
     public void Confirmation_UsesTheAvailablePairWhileTheProbeFails()
     {
         var config = Keep();

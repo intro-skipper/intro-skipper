@@ -119,9 +119,8 @@ public sealed class TestConfigHasher
         Case("BlackInterval cache changes with mode", Cache(threshold32, CacheEntryType.BlackInterval, AnalysisMode.Introduction), Cache(threshold32, CacheEntryType.BlackInterval, AnalysisMode.Credits), false);
         Case("BlackInterval cache differs from BlackFrame", Cache(threshold32, CacheEntryType.BlackFrame, AnalysisMode.Credits), Cache(threshold32, CacheEntryType.BlackInterval, AnalysisMode.Credits), false);
         Case("Credits BlackFrame cache invalidates pre-keyframe-filter rows", Cache(defaults, CacheEntryType.BlackFrame, AnalysisMode.Credits), "3C80558124EB7712", false);
-        Case("Keyframe cache invalidates seek-rebased timestamps", Cache(defaults, CacheEntryType.Keyframe, AnalysisMode.Introduction), "D3911E416274BAE9", false);
-        Case("Keyframe cache invalidates source-clock timestamps", Cache(defaults, CacheEntryType.Keyframe, AnalysisMode.Introduction), "DDD4F3C7A476C6B2", false);
-        Case("Keyframe cache timestamp version is pinned", Cache(defaults, CacheEntryType.Keyframe, AnalysisMode.Introduction), "DAF4A7D211B4EE7C", true);
+        Case("Keyframe cache invalidates the installed v2 rows", Cache(defaults, CacheEntryType.Keyframe, AnalysisMode.Introduction), "D3911E416274BAE9", false);
+        Case("Keyframe cache timestamp version is pinned", Cache(defaults, CacheEntryType.Keyframe, AnalysisMode.Introduction), "DDD4F3C7A476C6B2", true);
         Case("Keyframe cache remains mode independent", Cache(defaults, CacheEntryType.Keyframe, AnalysisMode.Introduction), Cache(defaults, CacheEntryType.Keyframe, AnalysisMode.Credits), true);
         Case("KeyframePage cache changes with threshold", Cache(threshold32, CacheEntryType.KeyframePage, AnalysisMode.Credits), Cache(threshold64, CacheEntryType.KeyframePage, AnalysisMode.Credits), false);
         Case("KeyframePage cache hash is unchanged", Cache(defaults, CacheEntryType.KeyframePage, AnalysisMode.Credits), "96373D9751D88252", true);
@@ -153,7 +152,7 @@ public sealed class TestConfigHasher
 
         // Pin the analysis identity for a preferred language under the configured stream-selection policy.
         // 12.0.6 wrote BC177183ECC85CBA here, under the old introduction chapter pattern.
-        Case("Introduction analysis with a preferred language is pinned", Analysis(english, AnalysisMode.Introduction), "CBA961CE4B043254", true);
+        Case("Introduction analysis with a preferred language is pinned", Analysis(english, AnalysisMode.Introduction), "6540FBDAB70887B0", true);
 
         // Toggling card credits changes credits output (when its analyzer is active), so it
         // must invalidate stored credits analysis instead of hash-matching a stale result. The legacy
@@ -174,7 +173,7 @@ public sealed class TestConfigHasher
         // The string is frozen to what releases before the credits pass wrote, except for the
         // chapter pattern. 12.0.6 wrote 353008E48A5F559E under the old credits chapter pattern,
         // and the new default reruns Credits once in every season.
-        Case("Credits analysis hash is pinned", Analysis(defaults, AnalysisMode.Credits), "7EF68040EE4E4EC7", true);
+        Case("Credits analysis hash is pinned", Analysis(defaults, AnalysisMode.Credits), "370A9C31E78E1FA9", true);
         // The credits pass reads none of these, so changing one must not rerun Credits.
         Case("Credits analysis ignores PreferChromaprint", Analysis(defaults, AnalysisMode.Credits), Analysis(new PluginConfiguration { PreferChromaprint = true }, AnalysisMode.Credits), true);
         Case("Credits analysis ignores the analysis percentage", Analysis(defaults, AnalysisMode.Credits), Analysis(new PluginConfiguration { AnalysisPercent = 40 }, AnalysisMode.Credits), true);
@@ -194,7 +193,7 @@ public sealed class TestConfigHasher
         Case("Credits analysis tracks vote limits under full-length chapters", Analysis(new PluginConfiguration { AnimePreviewFromCreditsEnd = true, FullLengthChapters = true }, AnalysisMode.Credits), Analysis(new PluginConfiguration { AnimePreviewFromCreditsEnd = true, FullLengthChapters = true, MinimumPreviewDuration = 30, MaximumPreviewDuration = 60 }, AnalysisMode.Credits), false);
         Case("Credits analysis changes with the preview chapter pattern under full-length chapters", Analysis(new PluginConfiguration { FullLengthChapters = true }, AnalysisMode.Credits), Analysis(new PluginConfiguration { FullLengthChapters = true, ChapterAnalyzerPreviewPattern = "Next" }, AnalysisMode.Credits), false);
         // Installs from before 10.11.22 still carry that release's default preview pattern.
-        Case("Credits analysis keeps the pinned hash under the pre-10.11.22 default preview pattern", Analysis(new PluginConfiguration { ChapterAnalyzerPreviewPattern = @"(^|\s)(Preview|PV|Sneak\s?Peek|Coming\s?(Up|Soon)|Next\s+(time|on|episode)|Extra|Teaser|Trailer)(?!\sEnd)(\s|:|$)" }, AnalysisMode.Credits), "7EF68040EE4E4EC7", true);
+        Case("Credits analysis keeps the pinned hash under the pre-10.11.22 default preview pattern", Analysis(new PluginConfiguration { ChapterAnalyzerPreviewPattern = @"(^|\s)(Preview|PV|Sneak\s?Peek|Coming\s?(Up|Soon)|Next\s+(time|on|episode)|Extra|Teaser|Trailer)(?!\sEnd)(\s|:|$)" }, AnalysisMode.Credits), "370A9C31E78E1FA9", true);
         Case("Preview analysis changes with the preview minimum", Analysis(defaults, AnalysisMode.Preview), Analysis(new PluginConfiguration { MinimumPreviewDuration = 30 }, AnalysisMode.Preview), false);
         Case("Recap analysis changes with chromaprint availability", Analysis(defaults, AnalysisMode.Recap), Analysis(defaults, AnalysisMode.Recap, ffmpegValid: false), false);
         Case("Preview analysis ignores chromaprint availability", Analysis(defaults, AnalysisMode.Preview), Analysis(defaults, AnalysisMode.Preview, ffmpegValid: false), true);
@@ -211,14 +210,14 @@ public sealed class TestConfigHasher
         // frame. The sting end token reruns Recap once in every season. 12.0.6 wrote
         // 584E57B3CA358E11 (subtitle-v1:584E57B3CA358E11:034582192926BF24 with subtitle detection
         // on), under the old recap chapter pattern.
-        Case("Recap analysis hash is pinned while subtitle detection is off", Analysis(defaults, AnalysisMode.Recap), "A7C626905F2D0CF0", true);
+        Case("Recap analysis hash is pinned while subtitle detection is off", Analysis(defaults, AnalysisMode.Recap), "9122EF7FAF5BC05E", true);
         Case("Recap analysis ignores the subtitle pattern while detection is off", Analysis(defaults, AnalysisMode.Recap), Analysis(new PluginConfiguration { SubtitleRecapPattern = "previously" }, AnalysisMode.Recap), true);
         Case("Preview analysis ignores the subtitle pattern while detection is off", Analysis(defaults, AnalysisMode.Preview), Analysis(new PluginConfiguration { SubtitlePreviewPattern = "preview" }, AnalysisMode.Preview), true);
 
         // With subtitle detection on, the hash is "subtitle-v1:", the conventional hash, ":" and a
         // hash of every setting. The pins keep a refactor of the hasher from changing what a
         // stored record means. A blank pattern detects nothing, so it hashes as detection off.
-        Case("Recap analysis hash is pinned while subtitle detection is on", Analysis(new PluginConfiguration { EnableSubtitleRecapDetection = true }, AnalysisMode.Recap), "subtitle-v1:A7C626905F2D0CF0:8C5986DAF7BAFC78", true);
+        Case("Recap analysis hash is pinned while subtitle detection is on", Analysis(new PluginConfiguration { EnableSubtitleRecapDetection = true }, AnalysisMode.Recap), "subtitle-v1:9122EF7FAF5BC05E:0A51933BD72A43FC", true);
         Case("Preview analysis hash is pinned while subtitle detection is on", Analysis(new PluginConfiguration { EnableSubtitlePreviewDetection = true }, AnalysisMode.Preview), "subtitle-v1:19C776EE18C06441:ED1EF897C859EA54", true);
         Case("Recap analysis treats a blank subtitle pattern as detection off", Analysis(new PluginConfiguration { EnableSubtitleRecapDetection = true, SubtitleRecapPattern = " " }, AnalysisMode.Recap), Analysis(defaults, AnalysisMode.Recap), true);
         Case("Preview analysis treats a blank subtitle pattern as detection off", Analysis(new PluginConfiguration { EnableSubtitlePreviewDetection = true, SubtitlePreviewPattern = string.Empty }, AnalysisMode.Preview), Analysis(defaults, AnalysisMode.Preview), true);

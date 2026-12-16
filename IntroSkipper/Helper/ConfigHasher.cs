@@ -131,7 +131,7 @@ internal static class ConfigHasher
                 $"analysis|v1|mode={mode}|action={action}|prefer={config.PreferChromaprint}|chap={config.ChapterAnalyzerIntroductionPattern}|fullchap={config.FullLengthChapters}|sbchap={config.EnableSponsorBlockChapterDetection}",
                 $"|pct={analysisPercent}|limit={analysisLengthLimit}|min={config.MinimumIntroDuration}|max={config.MaximumIntroDuration}",
                 $"|fpbits={config.MaximumFingerprintPointDifferences}|skip={config.MaximumTimeSkip}|shift={config.InvertedIndexShift}|chromaprint={ffmpegValid}{ChromaprintStreamToken(config)}{SettledConsensusToken(config, mode, action, ffmpegValid)}",
-                $"{AdjustmentHash(config, mode)}{ChapterSourceToken(source)}"),
+                $"{AdjustmentHash(config, mode)}{KeyframeTimestampToken(config, mode, action)}{ChapterSourceToken(source)}"),
 
             // Frozen at v3 on purpose: the credits pass replaced the first-wins chain
             // without a bump, because a bump re-fingerprints and re-scans every season a chapter
@@ -147,7 +147,7 @@ internal static class ConfigHasher
                 $"|bflegacy={config.UseLegacyBlackFrameAnalyzer}|bfrefine={config.RefineCreditsBoundary}|bfVersion=3{CreditsNonBlackToken(config)}",
                 $"|fpbits={config.MaximumFingerprintPointDifferences}|skip={config.MaximumTimeSkip}|shift={config.InvertedIndexShift}|chromaprint={ffmpegValid}{ChromaprintStreamToken(config)}{SettledConsensusToken(config, mode, action, ffmpegValid)}",
                 $"|animePreview={previewFromCreditsEnd}{(previewFromCreditsEnd ? PreviewCreditsToken(config) : string.Empty)}{ChapterEnhancementToken(config, action)}{PreviewChapterToken(config, action)}",
-                $"{AdjustmentHash(config, mode)}{ChapterSourceToken(source)}"),
+                $"{AdjustmentHash(config, mode)}{KeyframeTimestampToken(config, mode, action)}{ChapterSourceToken(source)}"),
 
             AnalysisMode.Recap => Invariant(
                 $"analysis|v3|mode={mode}|action={action}|prefer={config.PreferChromaprint}|chap={config.ChapterAnalyzerRecapPattern}|fullchap={config.FullLengthChapters}|sbchap={config.EnableSponsorBlockChapterDetection}|min={config.MinimumRecapDuration}|max={config.MaximumRecapDuration}{(includeSubtitleSettingsForMode ? ChapterBeforeSubtitlePrecedenceToken : string.Empty)}",
@@ -155,7 +155,7 @@ internal static class ConfigHasher
                 $"|recapBlackFrames={config.DetectRecapUsingBlackFrames}|bfmin={config.BlackFrameMinimumPercentage}|bfthr={config.BlackFrameThreshold}{RecapColdOpenToken(config)}{RecapStingEndToken}",
                 $"{(includeSubtitleSettingsForMode ? $"|subtitle=True|subtitlePattern={config.SubtitleRecapPattern}|subtitleLanguages={SubtitleLanguageSelection.Parse(config.SubtitleLanguages).Normalized}{SubtitleRecapEndToken}" : string.Empty)}",
                 $"|pct={analysisPercent}|limit={analysisLengthLimit}|fpbits={config.MaximumFingerprintPointDifferences}|skip={config.MaximumTimeSkip}|shift={config.InvertedIndexShift}|chromaprint={ffmpegValid}{ChromaprintStreamToken(config)}",
-                $"{AdjustmentHash(config, mode)}{ChapterSourceToken(source)}"),
+                $"{AdjustmentHash(config, mode)}{KeyframeTimestampToken(config, mode, action)}{ChapterSourceToken(source)}"),
 
             AnalysisMode.Preview => Invariant(
                 $"analysis|v2|mode={mode}|action={action}|chap={config.ChapterAnalyzerPreviewPattern}|fullchap={config.FullLengthChapters}|sbchap={config.EnableSponsorBlockChapterDetection}|min={config.MinimumPreviewDuration}|max={config.MaximumPreviewDuration}{(includeSubtitleSettingsForMode ? ChapterBeforeSubtitlePrecedenceToken : string.Empty)}",
@@ -349,10 +349,9 @@ internal static class ConfigHasher
             CacheEntryType.BlackInterval => Invariant(
                 $"cache|v3|{type}|{mode}|blackdetect=v1|threshold={config.BlackFrameThreshold}|bfmin={config.BlackFrameMinimumPercentage}|duration={BlackInterval.MinimumDetectionDuration}"),
 
-            // v2: VP9 keyframe listings select packet keyframes. v3: source timestamps.
-            // v4: discontinuity-corrected timestamps from integer PTS. v5: account for
-            // the format start time included in FFmpeg's rounded input seek offset.
-            CacheEntryType.Keyframe => $"cache|v5|{type}",
+            // v2: VP9 keyframe listings select packet keyframes. v3: source-clock keyframe
+            // times reconstructed from integer PTS, including FFmpeg's rounded seek/start offset.
+            CacheEntryType.Keyframe => $"cache|v3|{type}",
 
             // Every fact of a page is cached, and the threshold decides its black percentage. v2: the
             // page holds its time and black percentage directly; a v1 row would read back as zeros.
@@ -541,6 +540,16 @@ internal static class ConfigHasher
             $"|noise={config.SilenceDetectionMaximumNoise}|silDur={config.SilenceDetectionMinimumDuration}",
             $"|startOffset={startOffset}|includeStartOffsetWhenSnapping={includeStartOffsetWhenSnapping}|endOffset={endOffset}{creditsStartOffsetSemanticsToken}{includeEndOffsetWhenSnapping}");
     }
+
+    // A cache-version bump refreshes raw keyframe scans, but settled segments also need a new
+    // analysis identity so Re-check All Analysis can reopen their snap-derived boundaries.
+    // Only modes with non-chapter keyframe snaps carry this token, and only while snapping runs.
+    private static string KeyframeTimestampToken(PluginConfiguration config, AnalysisMode mode, AnalyzerAction action)
+        => config.SnapToKeyframe
+            && action != AnalyzerAction.None
+            && mode is AnalysisMode.Introduction or AnalysisMode.Credits or AnalysisMode.Recap
+                ? "|keyframeTimestamp=source-clock-v1"
+                : string.Empty;
 
     private static string Invariant(params FormattableString[] parts)
         => string.Concat(parts.Select(FormattableString.Invariant));

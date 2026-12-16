@@ -39,7 +39,7 @@ public sealed class TestCacheOperations
         using var scope = new CachingPluginScope();
         var itemId = Guid.NewGuid();
         var oldHash = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(
-            System.Text.Encoding.UTF8.GetBytes($"cache|v4|{CacheEntryType.Keyframe}")), 0, 8);
+            System.Text.Encoding.UTF8.GetBytes($"cache|v2|{CacheEntryType.Keyframe}")), 0, 8);
         var data = DetectionCacheService.CompressBrotli(new double[] { 10 });
         scope.CacheDatabase.Upsert(itemId, AnalysisMode.Introduction, CacheEntryType.Keyframe, 0, 30, data, string.Empty);
         Assert.False(scope.CacheService.TryRead(itemId, AnalysisMode.Introduction, CacheEntryType.Keyframe, 0, 30, scope.Config, out double[] _));
