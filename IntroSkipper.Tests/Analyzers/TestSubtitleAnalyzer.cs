@@ -527,17 +527,15 @@ public sealed class TestSubtitleAnalyzer
     // after it, and before an intro that follows it: at the first chapter start in that range,
     // else at the first black run of at least 2 s that starts in it. Runs are a start frame and
     // a frame count at 23.976 fps, so 48 frames last 2.002 s and 47 frames 1.96 s. The black
-    // scan covers the range Chromaprint and black-frame recaps scan, up to the intro start or
-    // MaximumRecapDetectionDuration plus the 2 s it reads past them, so the detection cache serves
-    // both from one decode. With no end the match is rejected: the mode settles and keeps its
-    // standing rows.
+    // scan covers the episode up to the end of that range, plus the 2 s it reads past it. With
+    // no end the match is rejected: the mode settles and keeps its standing rows.
     [Theory]
     [InlineData(new[] { 20d, 45 }, new[] { 720, 72 }, 0, 120, 45, 0)] // a chapter before an earlier run; one before 25 s is too early
-    [InlineData(new double[0], new[] { 480, 72, 720, 24, 1440, 72 }, 0, 120, 60.06, 122)] // a run before 25 s, a 1 s run, a 3 s run
-    [InlineData(new double[0], new[] { 960, 48 }, 0, 120, 40.04, 122)] // 48 frames
-    [InlineData(new double[0], new[] { 960, 47, 1680, 72 }, 0, 120, 70.07, 122)] // 47 frames are too short
+    [InlineData(new double[0], new[] { 480, 72, 720, 24, 1440, 72 }, 0, 120, 60.06, 132)] // a run before 25 s, a 1 s run, a 3 s run
+    [InlineData(new double[0], new[] { 960, 48 }, 0, 120, 40.04, 132)] // 48 frames
+    [InlineData(new double[0], new[] { 960, 47, 1680, 72 }, 0, 120, 70.07, 132)] // 47 frames are too short
     [InlineData(new[] { 55d }, new[] { 1440, 72 }, 50, 120, 0, 52)] // the intro at 50 s comes first, and is no end itself
-    [InlineData(new[] { 55d }, new[] { 1440, 72 }, 0, 40, 0, 122)] // MaximumRecapDuration ends the range at 50 s
+    [InlineData(new[] { 55d }, new[] { 1440, 72 }, 0, 40, 0, 52)] // MaximumRecapDuration ends the range at 50 s
     public async Task RecapSubtitle_EndsAtTheFirstChapterElseTheFirstLongBlackRun(double[] chapters, int[] runs, double introStart, int maximumRecapDuration, double expectedEnd, double expectedScanEnd)
     {
         var episodeId = Guid.NewGuid();
@@ -575,12 +573,12 @@ public sealed class TestSubtitleAnalyzer
     }
 
     // An episode that opens with its title sequence plays the intro before the recap cue. That
-    // intro does not cut the black scan short: the scan still reaches
-    // MaximumRecapDetectionDuration (plus the 2 s it reads past it), and the recap at the cue at 10 s ends at the 3 s run at
-    // 60.06 s. An intro that follows the cue still ends the scan at its start.
+    // intro does not cut the black scan short: the scan still reaches MaximumRecapDuration after
+    // the cue (plus the 2 s it reads past it), and the recap at the cue at 10 s ends at the 3 s
+    // run at 60.06 s. An intro that follows the cue still ends the scan at its start.
     [Theory]
-    [InlineData(0, 8, 60.06, 122)] // the intro at 0-8 s plays before the cue
-    [InlineData(10, 8, 60.06, 122)] // an intro starting at the cue plays before the recap
+    [InlineData(0, 8, 60.06, 132)] // the intro at 0-8 s plays before the cue
+    [InlineData(10, 8, 60.06, 132)] // an intro starting at the cue plays before the recap
     [InlineData(50, 30, 0, 52)] // the intro at 50 s follows the cue and ends the scan before the run
     public async Task RecapSubtitle_AnIntroBeforeTheCueDoesNotShortenTheBlackScan(double introStart, double introLength, double expectedEnd, double expectedScanEnd)
     {
@@ -610,6 +608,44 @@ public sealed class TestSubtitleAnalyzer
         (double Start, double End, SegmentSource Source)[] expected = expectedEnd > 0 ? [(10, expectedEnd, SegmentSource.Subtitle)] : [];
         Assert.Equal(expected, await StoredSegmentsAsync(database, episodeId, AnalysisMode.Recap));
         StubFFmpegService.Call[] scans = [new StubFFmpegService.RangeScan(0, expectedScanEnd, 0, config.BlackFrameThreshold, AnalysisMode.Recap)];
+        Assert.Equal(scans, ffmpeg.Calls);
+    }
+
+    // With default settings, a title sequence at 0-79 s and a recap cue at 81 s, the recap ends at
+    // a black run after MaximumRecapDetectionDuration (120 s from 0:00), because its range counts
+    // from the cue. A run that starts more than MaximumRecapDuration (120 s) after the cue is no
+    // end, though the scan reads 2 s past that.
+    [Theory]
+    [InlineData(4104, true)] // starts at 171.2 s
+    [InlineData(4824, false)] // starts at 201.2 s
+    public async Task RecapSubtitle_AfterATitleSequence_EndsWithinTheRecapDurationFromTheCue(int runStart, bool detected)
+    {
+        var episodeId = Guid.NewGuid();
+        var database = DatabaseTestHelpers.CreateTempSegmentDatabase();
+        await database.SeedUserSegmentAsync(episodeId, AnalysisMode.Introduction, DatabaseTestHelpers.Ticks(0), DatabaseTestHelpers.Ticks(79));
+
+        var config = new PluginConfiguration { EnableSubtitleRecapDetection = true };
+        using var pluginScope = EntrypointTestHelpers.CreatePluginScope(config);
+        var ffmpeg = new StubFFmpegService
+        {
+            Subtitles = _ => new([new SubtitleCue(81, 84, "Previously on the story")], Complete: true),
+            RangeBlackFrames = (_, range, _, _, _) => ScanFrames(range.End, [runStart, 72]),
+        };
+        var episode = new QueuedEpisode
+        {
+            EpisodeId = episodeId,
+            Duration = 3000,
+            IntroFingerprintEnd = 600,
+            Path = "episode.mkv",
+            AnalysisConfigHash = "subtitle",
+        };
+
+        await new SubtitleAnalyzer(NullLogger<SubtitleAnalyzer>.Instance, ffmpeg, database, config)
+            .AnalyzeMediaFiles([episode], AnalysisMode.Recap, CancellationToken.None);
+
+        (double Start, double End, SegmentSource Source)[] expected = detected ? [(81, runStart * 1001d / 24000, SegmentSource.Subtitle)] : [];
+        Assert.Equal(expected, await StoredSegmentsAsync(database, episodeId, AnalysisMode.Recap));
+        StubFFmpegService.Call[] scans = [new StubFFmpegService.RangeScan(0, 203, 0, config.BlackFrameThreshold, AnalysisMode.Recap)];
         Assert.Equal(scans, ffmpeg.Calls);
     }
 
