@@ -30,7 +30,7 @@ public class TestFFmpegService
         var filter = new FilterInstance("showinfo@token");
         const string Log = "[showinfo@token @ 0x1] config in time_base: 1/96000, frame_rate: 25/1\n"
             + "[showinfo@token @ 0x1] n: 0 pts: 8900888 pts_time:92.717583 fmt:yuv420p\n";
-        var frames = FFmpegOutputParser.ParseKeyFrames(Log, filter, 4, out var unaligned);
+        var frames = FFmpegOutputParser.ParseKeyFrames(Log, filter, 4, out var unaligned, out _);
         Assert.Equal(0, unaligned);
         Assert.Equal([96.7175834], frames);
     }
@@ -41,10 +41,25 @@ public class TestFFmpegService
         var filter = new FilterInstance("showinfo@token");
         const string Log = "[showinfo@token @ 0x1] config in time_base: 1001/24000, frame_rate: 24000/1001\n"
             + "[showinfo@token @ 0x1] n: 0 pts: 1 pts_time:0.041708 fmt:yuv420p\n";
-        Assert.Empty(FFmpegOutputParser.ParseKeyFrames(Log, filter, 4, out var unaligned));
-        Assert.Equal(1001, unaligned);
-        Assert.Equal([0.0417084], FFmpegOutputParser.ParseKeyFrames(Log, filter, 0, out unaligned));
+        var alignedSeek = FFmpegService.AlignKeyframeSeek(600, 1001, 24000);
+        Assert.Equal(599.974375, alignedSeek);
+        Assert.Equal([alignedSeek + 0.0417084], FFmpegOutputParser.ParseKeyFrames(Log, filter, alignedSeek, out var unaligned, out _));
         Assert.Equal(0, unaligned);
+    }
+
+    [Fact]
+    public void ParseKeyFrames_WithoutTimeBaseThrowsInsteadOfReturningAnEmptyScan()
+    {
+        var filter = new FilterInstance("showinfo@token");
+        const string Log = "[showinfo@token @ 0x1] n: 0 pts: 8900888 pts_time:92.717583 fmt:yuv420p\n";
+        Assert.Throws<InvalidDataException>(() => FFmpegOutputParser.ParseKeyFrames(Log, filter, 0, out _, out _));
+    }
+
+    [Fact]
+    public void AlignKeyframeSeek_UsesNearbyMicrosecondAndStreamTickBoundary()
+    {
+        Assert.Equal(599.974375, FFmpegService.AlignKeyframeSeek(600, 1001, 24000));
+        Assert.Equal(3.878875, FFmpegService.AlignKeyframeSeek(4, 1001, 24000));
     }
 
     [Theory]

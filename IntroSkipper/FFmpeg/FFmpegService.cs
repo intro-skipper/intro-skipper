@@ -489,13 +489,14 @@ internal sealed partial class FFmpegService : IFFmpegService
     /// <inheritdoc/>
     public async Task<double[]> DetectKeyFramesAsync(QueuedEpisode episode, TimeRange range, AnalysisMode mode, PluginConfiguration config, CancellationToken cancellationToken = default)
     {
-        // Keep FFmpeg's timestamp discontinuity correction enabled. Seek at a whole second
-        // representable in stream ticks, then add that exact offset to the decoded PTS.
+        // Keep FFmpeg's timestamp discontinuity correction enabled. Align the seek to the
+        // nearest earlier time representable in both the microsecond input clock and stream ticks.
         var showinfo = FilterInstance.Draw("showinfo");
         var seek = Math.Max(0, Math.Floor(range.Start));
         while (true)
         {
             long unalignedNumerator = 0;
+            long unalignedDenominator = 0;
             try
             {
                 var keyframes = await RunCachedScanAsync(
@@ -520,7 +521,7 @@ internal sealed partial class FFmpegService : IFFmpegService
                     hardwareDecodable: false,
                     raw =>
                     {
-                        var frames = FFmpegOutputParser.ParseKeyFrames(raw, showinfo, seek, out unalignedNumerator, _logger);
+                        var frames = FFmpegOutputParser.ParseKeyFrames(raw, showinfo, seek, out unalignedNumerator, out unalignedDenominator, _logger);
                         return unalignedNumerator == 0 ? frames : throw new InvalidDataException("The seek is not aligned to the stream time base.");
                     },
                     cancellationToken).ConfigureAwait(false);
@@ -528,11 +529,35 @@ internal sealed partial class FFmpegService : IFFmpegService
             }
             catch (InvalidDataException) when (unalignedNumerator != 0)
             {
-                // No result was cached. Repeat with a seek exactly representable in the
-                // stream's time base, including zero for unusually large numerators.
-                seek = Math.Floor(seek / unalignedNumerator) * unalignedNumerator;
+                // No result was cached. Re-run with an earlier seek on the shared
+                // microsecond and stream-tick grid, keeping the additional decode bounded.
+                var alignedSeek = AlignKeyframeSeek(seek, unalignedNumerator, unalignedDenominator);
+                if (alignedSeek >= seek)
+                {
+                    throw;
+                }
+
+                seek = alignedSeek;
             }
         }
+    }
+
+    internal static double AlignKeyframeSeek(double seekSeconds, long timeBaseNumerator, long timeBaseDenominator)
+    {
+        var ticksPerSecond = checked(timeBaseNumerator * 1_000_000);
+        var stepMicroseconds = ticksPerSecond / GreatestCommonDivisor(timeBaseDenominator, ticksPerSecond);
+        var seekMicroseconds = (long)Math.Floor(seekSeconds * 1_000_000);
+        return (seekMicroseconds / stepMicroseconds * stepMicroseconds) / 1_000_000d;
+    }
+
+    private static long GreatestCommonDivisor(long left, long right)
+    {
+        while (right != 0)
+        {
+            (left, right) = (right, left % right);
+        }
+
+        return left;
     }
 
     // A scan whose arguments need no probe of the file.

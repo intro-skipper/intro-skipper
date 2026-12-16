@@ -72,10 +72,17 @@ internal static partial class FFmpegOutputParser
     }
 
     // Read integer PTS rather than pts_time, whose printed precision can lose source ticks.
-    internal static double[] ParseKeyFrames(string raw, FilterInstance showinfo, double seekSeconds, out long unalignedNumerator, ILogger? logger = null)
+    internal static double[] ParseKeyFrames(
+        string raw,
+        FilterInstance showinfo,
+        double seekSeconds,
+        out long unalignedNumerator,
+        out long unalignedDenominator,
+        ILogger? logger = null)
     {
         var keyframes = new List<double>();
         unalignedNumerator = 0;
+        unalignedDenominator = 0;
         long numerator = 0;
         long denominator = 0;
 
@@ -90,11 +97,14 @@ internal static partial class FFmpegOutputParser
             {
                 numerator = long.Parse(timeBase.Groups["num"].Value, CultureInfo.InvariantCulture);
                 denominator = long.Parse(timeBase.Groups["den"].Value, CultureInfo.InvariantCulture);
-                // FFmpeg rounds the input seek offset to stream ticks. Seek on an integral
-                // multiple of the time-base numerator so the offset is exactly representable.
-                if (seekSeconds % numerator != 0)
+                // FFmpeg parses -ss in microseconds and then rescales it to stream ticks.
+                // Both conversions must be exact to reconstruct the source timestamp.
+                var seekMicroseconds = (decimal)seekSeconds * 1_000_000;
+                if (seekMicroseconds != decimal.Truncate(seekMicroseconds)
+                    || (seekMicroseconds * denominator) % (numerator * 1_000_000m) != 0)
                 {
                     unalignedNumerator = numerator;
+                    unalignedDenominator = denominator;
                     return [];
                 }
 
@@ -108,7 +118,12 @@ internal static partial class FFmpegOutputParser
             }
 
             var ptsText = frame.Groups["pts"].Value;
-            if (denominator == 0 || !long.TryParse(ptsText, CultureInfo.InvariantCulture, out var pts))
+            if (denominator == 0)
+            {
+                throw new InvalidDataException("A keyframe PTS was logged without its showinfo time base.");
+            }
+
+            if (!long.TryParse(ptsText, CultureInfo.InvariantCulture, out var pts))
             {
                 if (logger is not null)
                 {
