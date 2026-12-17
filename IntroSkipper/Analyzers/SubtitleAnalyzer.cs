@@ -175,9 +175,10 @@ internal sealed partial class SubtitleAnalyzer(
     // after it, and no later than an intro that follows the cue. The intro start itself is no
     // end: a cold open often plays between the recap and the intro. Inside that range the end
     // is the first chapter start, else the start of the first black run of at least
-    // RecapDetectionHelper.MinimumEndingBlackRun seconds. Black runs come from the scan
-    // Chromaprint and black-frame recaps make, over the same range, so the episode is scanned
-    // once; a recap ending after that range can end only at a chapter. Null when nothing
+    // RecapDetectionHelper.MinimumEndingBlackRun seconds. The black scan covers that same range.
+    // MaximumRecapDetectionDuration does not bound it: that limit counts from 0:00, where
+    // Chromaprint and black-frame recaps start, and a recap that follows a title sequence can end
+    // after it. An intro that plays before the cue does not bound it either. Null when nothing
     // qualifies. Changing this rule needs a new subtitle recap end token in ConfigHasher.
     private async Task<double?> FindRecapEndAsync(QueuedEpisode episode, double cueStart, CancellationToken cancellationToken)
     {
@@ -200,15 +201,13 @@ internal sealed partial class SubtitleAnalyzer(
             return chapterEnd;
         }
 
-        var scanEnd = await RecapDetectionHelper.GetMaximumBoundaryAsync(_database, episode, _config, cancellationToken).ConfigureAwait(false);
-        var latestRun = Math.Min(latest, scanEnd);
-        if (latestRun < earliest)
+        if (latest < earliest)
         {
             return null;
         }
 
-        var blackFrames = await RecapDetectionHelper.DetectAdaptiveBlackFramesAsync(_ffmpegService, episode, scanEnd, _config, cancellationToken).ConfigureAwait(false);
-        return RecapDetectionHelper.FirstBlackRunStart(blackFrames, RecapDetectionHelper.MinimumEndingBlackRun, earliest, latestRun);
+        var blackFrames = await RecapDetectionHelper.DetectAdaptiveBlackFramesAsync(_ffmpegService, episode, latest, _config, cancellationToken).ConfigureAwait(false);
+        return RecapDetectionHelper.FirstBlackRunStart(blackFrames, RecapDetectionHelper.MinimumEndingBlackRun, earliest, latest);
     }
 
     private Segment? FindPreview(QueuedEpisode episode, IReadOnlyList<SubtitleCue> cues, Regex regex)
