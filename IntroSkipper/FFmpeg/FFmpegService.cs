@@ -489,8 +489,11 @@ internal sealed partial class FFmpegService : IFFmpegService
     /// <inheritdoc/>
     public async Task<double[]> DetectKeyFramesAsync(QueuedEpisode episode, TimeRange range, AnalysisMode mode, PluginConfiguration config, CancellationToken cancellationToken = default)
     {
-        // -to runs after showinfo, so the parser clips keyframes logged past the requested window.
+        // Keep FFmpeg's timestamp-discontinuity correction enabled. Decode from a nearby whole
+        // second, then restore FFmpeg's rounded seek and container-start offset from integer PTS.
         var showinfo = FilterInstance.Draw("showinfo");
+        var seek = Math.Max(0, Math.Floor(range.Start));
+        long formatStartTimeMicroseconds = 0;
         var keyframes = await RunCachedScanAsync(
             episode,
             mode,
@@ -500,18 +503,19 @@ internal sealed partial class FFmpegService : IFFmpegService
             config,
             async () =>
             {
-                var codec = (await GetVideoStreamAsync(episode, cancellationToken).ConfigureAwait(false))?.Codec;
+                var stream = await GetVideoStreamAsync(episode, cancellationToken).ConfigureAwait(false);
+                formatStartTimeMicroseconds = stream?.FormatStartTimeMicroseconds ?? 0;
                 return
                 [
-                    .. KeyframeInput(codec, range.Start, episode.Path),
-                    "-to", range.Duration.ToString(CultureInfo.InvariantCulture),
+                    .. KeyframeInput(stream?.Codec, seek, episode.Path),
+                    "-to", (range.End - seek).ToString(CultureInfo.InvariantCulture),
                     "-an", "-dn", "-sn",
-                    "-vf", KeyframeFilters(codec, showinfo.Name),
+                    "-vf", KeyframeFilters(stream?.Codec, showinfo.Name),
                     "-f", "null", "-",
                 ];
             },
             hardwareDecodable: false,
-            raw => FFmpegOutputParser.ParseKeyFrames(raw, showinfo, range.Start, _logger),
+            raw => FFmpegOutputParser.ParseKeyFrames(raw, showinfo, seek, formatStartTimeMicroseconds, _logger),
             cancellationToken).ConfigureAwait(false);
         return [.. keyframes.Where(time => time >= range.Start && time <= range.End)];
     }

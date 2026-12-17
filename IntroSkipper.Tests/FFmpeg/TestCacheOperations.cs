@@ -33,6 +33,24 @@ public sealed class TestCacheOperations
 {
     private const string MostChannelsStreamCacheVariant = "policy=most-channels";
 
+    [Fact]
+    public void KeyframeCache_RejectsUnversionedAndPreviousRowsOnlyForKeyframes()
+    {
+        using var scope = new CachingPluginScope();
+        var itemId = Guid.NewGuid();
+        var oldHash = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(
+            System.Text.Encoding.UTF8.GetBytes($"cache|v2|{CacheEntryType.Keyframe}")), 0, 8);
+        var data = DetectionCacheService.CompressBrotli(new double[] { 10 });
+        scope.CacheDatabase.Upsert(itemId, AnalysisMode.Introduction, CacheEntryType.Keyframe, 0, 30, data, string.Empty);
+        Assert.False(scope.CacheService.TryRead(itemId, AnalysisMode.Introduction, CacheEntryType.Keyframe, 0, 30, scope.Config, out double[] _));
+
+        scope.CacheDatabase.Upsert(itemId, AnalysisMode.Introduction, CacheEntryType.Keyframe, 0, 30, data, oldHash);
+        Assert.False(scope.CacheService.TryRead(itemId, AnalysisMode.Introduction, CacheEntryType.Keyframe, 0, 30, scope.Config, out double[] _));
+
+        scope.CacheDatabase.Upsert(itemId, AnalysisMode.Introduction, CacheEntryType.Silence, 0, 30, DetectionCacheService.CompressBrotli(new TimeRange[] { new(1, 2) }), string.Empty);
+        Assert.True(scope.CacheService.TryRead(itemId, AnalysisMode.Introduction, CacheEntryType.Silence, 0, 30, scope.Config, out TimeRange[] _));
+    }
+
     [Theory]
     [InlineData(AnalysisMode.Introduction)]
     [InlineData(AnalysisMode.Credits)]
@@ -84,6 +102,42 @@ public sealed class TestCacheOperations
         var result = await scope.CreateFFmpegService().DetectSilenceAsync(episode, range, AnalysisMode.Introduction, scope.Config);
 
         Assert.Empty(result);
+    }
+
+    [Fact]
+    public async Task DetectKeyFramesAsync_ReconstructsCoarseTimeBaseWithoutRescanning()
+    {
+        using var scope = new CachingPluginScope();
+        using var ffmpeg = new FakeFfmpegScript(
+            "[showinfo@TOKEN @ 0x1] config in time_base: 1001/24000, frame_rate: 24000/1001\n[showinfo@TOKEN @ 0x1] n: 0 pts: 0 pts_time:0 fmt:yuv420p\n",
+            [],
+            exactShowinfoToken: true);
+        var episode = new QueuedEpisode { EpisodeId = Guid.NewGuid(), Path = "/missing.mkv" };
+        var logger = new ScanLogger();
+
+        var frames = await scope.CreateFFmpegService(logger).DetectKeyFramesAsync(
+            episode, new(600, 607), AnalysisMode.Introduction, scope.Config);
+
+        Assert.True(frames.SequenceEqual([600.0160834]), string.Join(Environment.NewLine, logger.Processes));
+        var scans = logger.Processes.Where(process => process.Contains("-skip_frame", StringComparison.Ordinal)).ToArray();
+        Assert.Single(scans);
+        Assert.Contains("-ss 600", scans[0], StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task DetectKeyFramesAsync_MissingTimeBaseDoesNotCacheAnEmptyResult()
+    {
+        using var scope = new CachingPluginScope();
+        using var ffmpeg = new FakeFfmpegScript(
+            "[showinfo@TOKEN @ 0x1] n: 0 pts: 1000 pts_time:1 fmt:yuv420p\n",
+            [],
+            exactShowinfoToken: true);
+        var episode = new QueuedEpisode { EpisodeId = Guid.NewGuid(), Path = "/missing.mkv" };
+
+        await Assert.ThrowsAsync<InvalidDataException>(() => scope.CreateFFmpegService().DetectKeyFramesAsync(
+            episode, new(0, 6), AnalysisMode.Introduction, scope.Config));
+
+        Assert.Null(scope.CacheDatabase.FindEntry(episode.EpisodeId, AnalysisMode.Introduction, CacheEntryType.Keyframe, 0, 6));
     }
 
     /// <summary>
@@ -959,7 +1013,7 @@ public sealed class TestCacheOperations
     {
         var encoding = new EncodingOptions { HardwareDecodingCodecs = ticked.Split(','), EnableDecodingColorDepth10Hevc = tenBitHevc };
 
-        Assert.Equal(hardware, FFmpegService.DecodesOnHardware(encoding, codec is null ? null : new(codec, pixelFormat, null)));
+        Assert.Equal(hardware, FFmpegService.DecodesOnHardware(encoding, codec is null ? null : new(codec, pixelFormat, null, 0)));
     }
 
     /// <summary>
@@ -1466,7 +1520,7 @@ public sealed class TestCacheOperations
     {
         private readonly DirectoryInfo _directory = Directory.CreateTempSubdirectory("IntroSkipper.Tests.");
 
-        public FakeFfmpegScript(string log, byte[] frames, bool hangs = false, string probe = "", string hardwareLog = "", byte[]? hardwareFrames = null, bool hardwareHangs = false, int hardwareExitCode = 1, bool probeHangs = false, string? filteredLog = null, byte[]? filteredFrames = null)
+        public FakeFfmpegScript(string log, byte[] frames, bool hangs = false, string probe = "", string hardwareLog = "", byte[]? hardwareFrames = null, bool hardwareHangs = false, int hardwareExitCode = 1, bool probeHangs = false, string? filteredLog = null, byte[]? filteredFrames = null, bool exactShowinfoToken = false)
         {
             var logPath = Write("log", log);
             var framesPath = Write("frames", frames);
@@ -1489,7 +1543,9 @@ public sealed class TestCacheOperations
                     "set \"token=%*\"",
                     "set \"token=!token:*showinfo@=!\"",
                     "set \"token=!token:*blackframe@=!\"",
-                    "for /f \"delims==\" %%t in (\"!token!\") do set \"token=%%t\"",
+                    exactShowinfoToken
+                        ? "for /f \"tokens=1 delims= \" %%t in (\"!token!\") do set \"token=%%t\""
+                        : "for /f \"delims==\" %%t in (\"!token!\") do set \"token=%%t\"",
                     $"echo %* | findstr /c:\"-hwaccel\" >nul && ({Log(hardwareLogPath)} & type \"{hardwareFramesPath}\" {(hardwareHangs ? "& " + Sleep + " " : string.Empty)}& exit /b {hardwareExitCode})",
                     .. filteredLog is null ? Array.Empty<string>() : [$"echo %* | findstr /c:\"-bsf:v\" >nul && ({Log(filteredLogPath)} & type \"{filteredFramesPath}\" & exit /b {filteredExitCode})"],
                     Log(logPath),
