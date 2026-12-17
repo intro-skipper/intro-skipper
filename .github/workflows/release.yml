@@ -15,9 +15,16 @@ permissions:
   id-token: write
   attestations: write
 
+# One release at a time per branch: overlapping runs would compute the same
+# version from the same csproj. A queued run waits; none is cancelled mid-release.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
   build:
     runs-on: ubuntu-latest
+    environment: release
 
     steps:
       - uses: actions/checkout@v7
@@ -104,6 +111,18 @@ jobs:
         with:
           subject-path: IntroSkipper/bin/Release/${{ env.DOTNET_TFM }}/IntroSkipper.dll
 
+      - name: Check the branch has not moved
+        # The version bump is pushed onto the built commit at the end. If the
+        # branch advanced during the run (signing or approval waits), that push
+        # would be rejected after the release is public, and a queued run would
+        # reuse this version. Stop before touching any release instead; dispatch again.
+        run: |
+          REMOTE_HEAD=$(git ls-remote origin "refs/heads/${GITHUB_REF_NAME}" | cut -f1)
+          if [ "$REMOTE_HEAD" != "$GITHUB_SHA" ]; then
+            echo "::error::${GITHUB_REF_NAME} moved from ${GITHUB_SHA} to ${REMOTE_HEAD} during the run. Dispatch the release again."
+            exit 1
+          fi
+
       - name: Remove old release if exits
         if: ${{ github.repository == 'intro-skipper/intro-skipper-test' }}
         run: gh release delete "${{ env.MAIN_VERSION }}/v${{ env.NEW_FILE_VERSION }}" --cleanup-tag --yes || true
@@ -112,12 +131,14 @@ jobs:
 
       - name: Create new release with tag
         if: github.event_name != 'pull_request'
+        # Tag the commit that was built and signed, not whatever the branch head
+        # is by the time signing approval completes.
         run: |
           ASSETS=("intro-skipper-v${{ env.NEW_FILE_VERSION }}.zip")
           if [ -f "intro-skipper-v${{ env.NEW_FILE_VERSION }}.spdx.json" ]; then
             ASSETS+=("intro-skipper-v${{ env.NEW_FILE_VERSION }}.spdx.json")
           fi
-          gh release create "${{ env.MAIN_VERSION }}/v${{ env.NEW_FILE_VERSION }}" "${ASSETS[@]}" --title "v${{ env.NEW_FILE_VERSION }}" --latest --generate-notes --target ${{ env.MAIN_VERSION }}
+          gh release create "${{ env.MAIN_VERSION }}/v${{ env.NEW_FILE_VERSION }}" "${ASSETS[@]}" --title "v${{ env.NEW_FILE_VERSION }}" --latest --generate-notes --target ${{ github.sha }}
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
