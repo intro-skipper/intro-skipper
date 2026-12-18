@@ -42,6 +42,7 @@ public sealed class TestConfigHasher
         nameof(PluginConfiguration.SkipFirstEpisode),
         nameof(PluginConfiguration.SkipFirstEpisodeAnime),
         nameof(PluginConfiguration.MaxParallelism),
+        nameof(PluginConfiguration.AnalysisBudgetMinutes),
         nameof(PluginConfiguration.ProcessThreads),
         nameof(PluginConfiguration.ScanTimeoutSeconds),
         nameof(PluginConfiguration.ProcessPriority),

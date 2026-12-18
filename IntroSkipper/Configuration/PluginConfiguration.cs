@@ -668,6 +668,15 @@ public class PluginConfiguration : BasePluginConfiguration
     public int MaxParallelism { get; set; } = 2;
 
     /// <summary>
+    /// Gets or sets how long, in minutes, one analysis pass may run before it stops and leaves the
+    /// seasons it did not reach to the next pass. A pass that runs out of budget finishes normally,
+    /// and the next library or changed-items pass continues with the seasons still open. 0 removes
+    /// the limit, as did the releases before the setting existed. Not hashed: it changes when a pass
+    /// stops, not what the analysis produces.
+    /// </summary>
+    public int AnalysisBudgetMinutes { get; set; }
+
+    /// <summary>
     /// Gets or sets the number of codec worker threads used by each ffmpeg process.
     /// A value of 0 lets ffmpeg choose automatically. This does not limit the number of
     /// ffmpeg processes; <see cref="MaxParallelism"/> controls concurrent analysis work.

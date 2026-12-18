@@ -112,6 +112,11 @@ public partial class BaseItemAnalyzerTask(
             CancellationToken = cancellationToken
         };
 
+        // A manual scan is the user asking for this library now, so it runs to the end. Library and
+        // changed-items passes stop when their budget runs out and leave the rest to the next pass,
+        // so a configuration change that reopens every season cannot hold the server for hours.
+        var budget = manualScan ? AnalysisBudget.Unlimited : AnalysisBudget.FromMinutes(Config.AnalysisBudgetMinutes, DateTime.UtcNow);
+
         // A scoped pass collects the seasons and series it could not analyze and throws
         // once the rest have run, so a manual scan of a broken season reports as failed.
         var failures = scope is null ? null : new ConcurrentQueue<Exception>();
@@ -120,7 +125,7 @@ public partial class BaseItemAnalyzerTask(
         // free up. A series' episodes are in memory only while its seasons run, and the
         // slots share the seasons of one large series.
         await Parallel.ForEachAsync(
-            SeasonsInScope(owners, scope, failures, progress),
+            SeasonsInScope(owners, scope, failures, progress, budget),
             options,
             (season, ct) => new ValueTask(TryAnalyzeSeasonAsync(season, modes, ffmpegCheck.Valid, manualScan, failures, ct))).ConfigureAwait(false);
         progress.Report(100);
@@ -155,12 +160,20 @@ public partial class BaseItemAnalyzerTask(
 
     // Resolves the owners in order, yielding the seasons in scope: every season, or those
     // keyed by or holding a requested item. An owner that fails to resolve is skipped and,
-    // when failures is given, recorded there. Progress counts the owners reached.
-    private IEnumerable<ResolvedSeason> SeasonsInScope(IReadOnlyList<BaseItem> owners, HashSet<Guid>? scope, ConcurrentQueue<Exception>? failures, IProgress<double> progress)
+    // when failures is given, recorded there. Progress counts the owners reached. The
+    // enumeration ends at the last season the pass has budget for.
+    private IEnumerable<ResolvedSeason> SeasonsInScope(IReadOnlyList<BaseItem> owners, HashSet<Guid>? scope, ConcurrentQueue<Exception>? failures, IProgress<double> progress, AnalysisBudget budget)
     {
         var yielded = 0;
-        for (var i = 0; i < owners.Count; i++)
+        var exhausted = false;
+        for (var i = 0; i < owners.Count && !exhausted; i++)
         {
+            if (budget.IsExhausted(DateTime.UtcNow))
+            {
+                exhausted = true;
+                break;
+            }
+
             progress.Report(100.0 * i / owners.Count);
             if (!_seasonResolver.TryResolve(owners[i], includeExcluded: false, out var seasons))
             {
@@ -170,6 +183,12 @@ public partial class BaseItemAnalyzerTask(
 
             foreach (var season in seasons)
             {
+                if (budget.IsExhausted(DateTime.UtcNow))
+                {
+                    exhausted = true;
+                    break;
+                }
+
                 if (scope is null || scope.Contains(season.Key) || season.Episodes.Any(episode => scope.Contains(episode.EpisodeId)))
                 {
                     yielded++;
@@ -178,7 +197,11 @@ public partial class BaseItemAnalyzerTask(
             }
         }
 
-        if (scope is not null && yielded == 0)
+        if (exhausted)
+        {
+            LogAnalysisBudgetExhausted(_logger, Config.AnalysisBudgetMinutes);
+        }
+        else if (scope is not null && yielded == 0)
         {
             LogNothingInScope(_logger, scope.Count);
         }
@@ -1213,6 +1236,9 @@ public partial class BaseItemAnalyzerTask(
 
     [LoggerMessage(Level = LogLevel.Information, Message = "None of the {Count} requested items resolved to a season to analyze")]
     private static partial void LogNothingInScope(ILogger logger, int count);
+
+    [LoggerMessage(Level = LogLevel.Information, Message = "Analysis budget of {Minutes} minutes is used up; stopping this pass and leaving the seasons it did not reach to the next one")]
+    private static partial void LogAnalysisBudgetExhausted(ILogger logger, int minutes);
 
     [LoggerMessage(Level = LogLevel.Error, Message = "Failed to analyze {Series} season {Season} ({Key}); skipping it this pass")]
     private static partial void LogSeasonFailed(ILogger logger, Exception exception, string series, int season, Guid key);

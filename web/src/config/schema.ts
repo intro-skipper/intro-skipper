@@ -543,6 +543,13 @@ export const configSchema = {
         description:
             "Follows Jellyfin's hardware settings for the keyframe, recap and black interval scans, in software while a video transcode runs. Can be slower on weak integrated GPUs and 10-bit HEVC, so measure before leaving it on.",
     },
+    AnalysisBudgetMinutes: {
+        kind: "number",
+        label: "Analysis time budget per pass (minutes)",
+        min: 0,
+        description:
+            "Stop a library or changed-items pass after this many minutes and leave the seasons it did not reach to the next pass, so a re-analysis does not hold the server for hours. Manual scans always run to the end. 0 disables the limit.",
+    },
     ScanTimeoutSeconds: {
         kind: "number",
         label: "FFmpeg scan timeout (seconds)",
