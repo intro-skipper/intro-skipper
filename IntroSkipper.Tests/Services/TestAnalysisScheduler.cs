@@ -319,7 +319,7 @@ public sealed class TestAnalysisScheduler
 
         var changedRequest = new TaskCompletionSource<Task>(TaskCreationOptions.RunContinuationsAsynchronously);
         var check = 0;
-        h.Ffmpeg.VersionCheck = () =>
+        h.VersionCheckOverride = () =>
         {
             switch (Interlocked.Increment(ref check))
             {
@@ -595,7 +595,7 @@ public sealed class TestAnalysisScheduler
                 VersionCheck = () =>
                 {
                     Record("analyze");
-                    return versionCheck is null ? false : versionCheck();
+                    return VersionCheckOverride?.Invoke() ?? (versionCheck is null ? false : versionCheck());
                 },
             };
             var resolver = EntrypointTestHelpers.CreateSeasonResolver(library);
@@ -628,6 +628,9 @@ public sealed class TestAnalysisScheduler
         public bool SeriesQueryFails { get; set; }
 
         public GatedFfmpeg Ffmpeg { get; }
+
+        /// <summary>Gets or sets a per-test override for the FFmpeg version check.</summary>
+        public Func<bool>? VersionCheckOverride { get; set; }
 
         /// <summary>Gets the manual scan's eraser: counts erases and runs its hook, which records "erase" unless a test replaces it, before erasing for real.</summary>
         public StubSegmentEraser Eraser { get; }
