@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 using System.Text.Json;
+using System.Text.Json.Serialization;
 using System.Threading.Channels;
 using IntroSkipper.Configuration;
 using IntroSkipper.FFmpeg;
@@ -31,7 +32,7 @@ namespace IntroSkipper.Services;
 /// starts, not when the scan was requested. A library pass (from the scheduled task)
 /// starts once the worker is free and every pending manual scan has run. A budgeted
 /// library request yields between seasons and resumes after manual scans and due changed
-/// items. Changed items stay in their own batch and are never absorbed by a library slice.
+/// items. Changed items stay in their own pass and are never absorbed by a library slice.
 /// A pass waits for the pass in flight; only the
 /// scheduled task's own token or shutdown cancels a running pass. Requests arriving during
 /// a pass wait for the next one. Pending requests are dropped on shutdown.
@@ -54,6 +55,10 @@ public sealed partial class AnalysisScheduler(
     internal static readonly TimeSpan QuietPeriod = TimeSpan.FromSeconds(60);
 
     private static readonly Progress<double> NoProgress = new();
+    private static readonly JsonSerializerOptions ConfigurationSignatureOptions = new()
+    {
+        NumberHandling = JsonNumberHandling.AllowNamedFloatingPointLiterals
+    };
 
     private readonly BaseItemAnalyzerTask _analyzer = analyzer;
     private readonly SeasonResolver _seasonResolver = seasonResolver;
@@ -209,7 +214,7 @@ public sealed partial class AnalysisScheduler(
     /// <param name="cancellationToken">Cancels this request only. While it waits it is withdrawn and the call returns at once; once its pass runs, the pass is cancelled and the call returns when it has stopped. Other requests stay queued.</param>
     /// <returns>A task that completes when the pass has run.</returns>
     /// <exception cref="OperationCanceledException">The request was cancelled, or the queue has stopped.</exception>
-    /// <exception cref="InvalidOperationException">A library pass is already requested and has not started.</exception>
+    /// <exception cref="InvalidOperationException">A library pass is already pending or running.</exception>
     public async Task RunLibraryAsync(IProgress<double> progress, CancellationToken cancellationToken)
     {
         var request = new LibraryRequest(progress, NewCompletion(), cancellationToken);
@@ -220,9 +225,9 @@ public sealed partial class AnalysisScheduler(
                 throw new OperationCanceledException("The analysis queue has stopped.");
             }
 
-            if (_libraryRequest is not null)
+            if (_libraryRequest is not null || _running?.Kind is PassKind.Library)
             {
-                throw new InvalidOperationException("A library pass is already requested.");
+                throw new InvalidOperationException("A library pass is already pending or running.");
             }
 
             _libraryRequest = request;
@@ -348,7 +353,7 @@ public sealed partial class AnalysisScheduler(
         }
     }
 
-    // Under _lock. Manual scans go first. A due changed-items batch gets a turn between
+    // Under _lock. Manual scans go first. A due changed-item pass gets a turn between
     // library slices; an initial library request still runs before changed items.
     private (Pass? Pass, DateTimeOffset? Due) Dequeue()
     {
@@ -380,6 +385,8 @@ public sealed partial class AnalysisScheduler(
         {
             _libraryRequest = null;
             library.IsContinuation = false;
+            var resetFingerprintFailures = !library.HasStarted;
+            library.HasStarted = true;
             var configurationSignature = CurrentConfigurationSignature();
             if (library.ConfigurationSignature is null)
             {
@@ -387,7 +394,8 @@ public sealed partial class AnalysisScheduler(
             }
             else if (library.ConfigurationSignature != configurationSignature)
             {
-                library.Cursor = null;
+                library.LastOwnerId = null;
+                library.OwnerSeasonCursors.Clear();
                 library.CompletedOwners.Clear();
                 library.ConfigurationSignature = configurationSignature;
             }
@@ -400,8 +408,10 @@ public sealed partial class AnalysisScheduler(
                     library.Progress,
                     cancellationToken,
                     budget: budget,
-                    cursor: library.Cursor,
-                    completedOwnerIds: library.CompletedOwners).ConfigureAwait(false),
+                    lastOwnerId: library.LastOwnerId,
+                    ownerSeasonCursors: library.OwnerSeasonCursors,
+                    completedOwnerIds: library.CompletedOwners,
+                    resetFingerprintFailures: resetFingerprintFailures).ConfigureAwait(false),
                 [library.Completion],
                 null,
                 library,
@@ -450,7 +460,7 @@ public sealed partial class AnalysisScheduler(
     }
 
     private static string CurrentConfigurationSignature()
-        => JsonSerializer.Serialize(Plugin.Instance?.Configuration ?? new PluginConfiguration());
+        => JsonSerializer.Serialize(Plugin.Instance?.Configuration ?? new PluginConfiguration(), ConfigurationSignatureOptions);
 
     // Waits for a request, or until the pending changed items are due, whichever is first.
     private async Task WaitForWorkAsync(DateTimeOffset? due, CancellationToken stoppingToken)
@@ -518,18 +528,25 @@ public sealed partial class AnalysisScheduler(
             {
                 if (configurationChanged)
                 {
-                    pass.LibraryRequest!.Cursor = null;
+                    pass.LibraryRequest!.LastOwnerId = null;
+                    pass.LibraryRequest.OwnerSeasonCursors.Clear();
                     pass.LibraryRequest.CompletedOwners.Clear();
                     pass.LibraryRequest.ConfigurationSignature = CurrentConfigurationSignature();
                 }
                 else
                 {
-                    pass.LibraryRequest!.Cursor = sliceResult!.Value.Cursor;
+                    pass.LibraryRequest!.LastOwnerId = sliceResult!.Value.LastOwnerId;
                 }
 
                 pass.LibraryRequest.IsContinuation = true;
                 _libraryRequest = pass.LibraryRequest;
                 libraryRequeued = true;
+            }
+            else if (deferLibrarySlice)
+            {
+                // The slice made partial progress, but shutdown or request cancellation
+                // prevented its continuation from being queued. Do not report success.
+                outcome = PassOutcome.Cancelled;
             }
 
             if (retryChangedItems && !_stopped)
@@ -631,9 +648,13 @@ public sealed partial class AnalysisScheduler(
 
         public CancellationToken CancellationToken { get; } = cancellationToken;
 
-        public BaseItemAnalyzerTask.AnalysisCursor? Cursor { get; set; }
+        public Guid? LastOwnerId { get; set; }
+
+        public Dictionary<Guid, Guid?> OwnerSeasonCursors { get; } = [];
 
         public HashSet<Guid> CompletedOwners { get; } = [];
+
+        public bool HasStarted { get; set; }
 
         public string? ConfigurationSignature { get; set; }
 

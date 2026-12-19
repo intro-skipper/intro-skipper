@@ -63,7 +63,7 @@ public partial class BaseItemAnalyzerTask(
     /// contain, the given items. A season or series that fails is logged and skipped. A
     /// scoped pass throws those failures once its other seasons have run.
     /// </summary>
-    /// <param name="progress">Progress reporter, advanced as each series or movie is reached.</param>
+    /// <param name="progress">Progress reporter. Intermediate values are estimates; 100 is reported after every season finishes.</param>
     /// <param name="cancellationToken">Cancellation token.</param>
     /// <param name="itemIds">Ids of the seasons, movies or episodes to analyze, or <see langword="null"/> for the whole library.</param>
     /// <param name="manualScan">Whether a manual scan requested the pass, which analyzes Season 0 even while <see cref="PluginConfiguration.AnalyzeSeasonZero"/> is off.</param>
@@ -87,13 +87,15 @@ public partial class BaseItemAnalyzerTask(
         bool manualScan = false,
         (bool Valid, FFmpegCheckResult Result)? precheckedFfmpegCheck = null,
         AnalysisBudget budget = default,
-        AnalysisCursor? cursor = null,
-        HashSet<Guid>? completedOwnerIds = null)
+        Guid? lastOwnerId = null,
+        Dictionary<Guid, Guid?>? ownerSeasonCursors = null,
+        HashSet<Guid>? completedOwnerIds = null,
+        bool resetFingerprintFailures = true)
     {
         if (itemIds?.Count == 0)
         {
             progress.Report(100);
-            return new AnalysisSliceResult(true, cursor);
+            return new AnalysisSliceResult(true, lastOwnerId);
         }
 
         var (modes, ffmpegCheck) = await StartRunAsync(precheckedFfmpegCheck, cancellationToken).ConfigureAwait(false);
@@ -107,29 +109,40 @@ public partial class BaseItemAnalyzerTask(
         // A scoped run resolves only the series and movies owning the requested items. A
         // full run resolves every series and movie.
         var scope = itemIds?.ToHashSet();
-        if (scope is null)
+        if (scope is null && resetFingerprintFailures)
         {
             WarningManager.ResetFingerprintFailures();
         }
 
         var owners = scope is null ? _seasonResolver.EnumerateLibrary(out _) : _seasonResolver.OwnersOf(scope);
-        completedOwnerIds?.IntersectWith(owners.Select(owner => owner.Id));
+        var ownerIds = owners.Select(owner => owner.Id).ToHashSet();
+        completedOwnerIds?.IntersectWith(ownerIds);
+        if (ownerSeasonCursors is not null)
+        {
+            foreach (var staleOwnerId in ownerSeasonCursors.Keys.Where(ownerId => !ownerIds.Contains(ownerId)).ToList())
+            {
+                ownerSeasonCursors.Remove(staleOwnerId);
+            }
+        }
+
         if (owners.Count == 0 && scope is null)
         {
             LogNoLibrariesSelected(_logger);
-            return new AnalysisSliceResult(true, null);
+            return new AnalysisSliceResult(true, lastOwnerId);
         }
 
         var options = new ParallelOptions
         {
-            MaxDegreeOfParallelism = Math.Max(1, Config.MaxParallelism),
+            // A budgeted pass checkpoints at season boundaries. Serial execution ensures
+            // the checkpoint never moves past a season that is still running.
+            MaxDegreeOfParallelism = budget.IsUnlimited ? Math.Max(1, Config.MaxParallelism) : 1,
             CancellationToken = cancellationToken
         };
 
         // A scoped pass collects the seasons and series it could not analyze and throws
         // once the rest have run, so a manual scan of a broken season reports as failed.
         var failures = scope is null ? null : new ConcurrentQueue<Exception>();
-        var slice = new SliceState(cursor, completedOwnerIds);
+        var slice = new SliceState(lastOwnerId, ownerSeasonCursors, completedOwnerIds);
 
         // The seasons stream out of the owners one series at a time as the parallel slots
         // free up. A series' episodes are in memory only while its seasons run, and the
@@ -148,7 +161,7 @@ public partial class BaseItemAnalyzerTask(
             progress.Report(100);
         }
 
-        return new AnalysisSliceResult(!slice.BudgetExhausted, slice.Cursor);
+        return new AnalysisSliceResult(!slice.BudgetExhausted, slice.LastOwnerId);
     }
 
     // A season that throws is logged and skipped so the pass goes on to the others: a
@@ -174,9 +187,8 @@ public partial class BaseItemAnalyzerTask(
         }
     }
 
-    // Resolves the owners in order, yielding the seasons in scope: every season, or those
-    // keyed by or holding a requested item. An owner that fails to resolve is skipped and,
-    // when failures is given, recorded there. Progress counts the owners reached.
+    // Resolves owners in rotation and resumes each at its own last season. An owner that
+    // fails to resolve is skipped and, when failures is given, recorded there.
     private IEnumerable<ResolvedSeason> SeasonsInScope(
         IReadOnlyList<BaseItem> owners,
         HashSet<Guid>? scope,
@@ -186,43 +198,40 @@ public partial class BaseItemAnalyzerTask(
         SliceState slice)
     {
         var yielded = 0;
-        var cursorOwnerIndex = slice.Cursor is { } cursor ? IndexOfOwner(owners, cursor.OwnerId) : -1;
+        var cursorOwnerIndex = slice.LastOwnerId is { } cursorOwnerId ? IndexOfOwner(owners, cursorOwnerId) : -1;
         var orderedOwners = cursorOwnerIndex < 0
             ? owners
             : owners.Skip(cursorOwnerIndex + 1).Concat(owners.Take(cursorOwnerIndex + 1));
         var ownerIndex = 0;
         foreach (var owner in orderedOwners)
         {
-            if (slice.CompletedOwnerIds is null)
-            {
-                progress.Report(100.0 * ownerIndex / owners.Count);
-            }
-
             ownerIndex++;
             if (BudgetIsExhausted(budget, slice))
             {
                 yield break;
             }
 
+            if (slice.CompletedOwnerIds?.Contains(owner.Id) == true)
+            {
+                continue;
+            }
+
+            ReportOwnerProgress(progress, slice, owners.Count, ownerIndex);
+
             if (!_seasonResolver.TryResolve(owner, includeExcluded: false, out var seasons))
             {
                 failures?.Enqueue(new InvalidOperationException($"Could not resolve {owner.Name} ({owner.Id})"));
-                slice.Cursor = new AnalysisCursor(owner.Id, null);
+                slice.LastOwnerId = owner.Id;
                 slice.CompletedOwnerIds?.Add(owner.Id);
-                ReportOwnerProgress(progress, slice, owners.Count, ownerIndex);
                 continue;
             }
 
             var seasonStartIndex = 0;
-            if (slice.Cursor is { } previous && previous.OwnerId == owner.Id)
+            if (slice.OwnerSeasonCursors?.TryGetValue(owner.Id, out var lastSeasonKey) == true)
             {
-                if (previous.SeasonKey is null)
+                if (lastSeasonKey is { } previousSeasonKey)
                 {
-                    seasonStartIndex = seasons.Count;
-                }
-                else
-                {
-                    var previousIndex = IndexOfSeason(seasons, previous.SeasonKey.Value);
+                    var previousIndex = IndexOfSeason(seasons, previousSeasonKey);
                     if (previousIndex >= 0)
                     {
                         seasonStartIndex = previousIndex + 1;
@@ -241,17 +250,18 @@ public partial class BaseItemAnalyzerTask(
                 if (scope is null || scope.Contains(season.Key) || season.Episodes.Any(episode => scope.Contains(episode.EpisodeId)))
                 {
                     yielded++;
-                    slice.Cursor = new AnalysisCursor(owner.Id, season.Key);
+                    slice.LastOwnerId = owner.Id;
+                    if (slice.OwnerSeasonCursors is not null)
+                    {
+                        slice.OwnerSeasonCursors[owner.Id] = season.Key;
+                    }
+
                     slice.SeasonsYielded++;
                     yield return season;
                 }
             }
 
-            if (seasons.Count == 0)
-            {
-                slice.Cursor = new AnalysisCursor(owner.Id, null);
-            }
-
+            slice.LastOwnerId = owner.Id;
             slice.CompletedOwnerIds?.Add(owner.Id);
             ReportOwnerProgress(progress, slice, owners.Count, ownerIndex);
         }
@@ -264,14 +274,13 @@ public partial class BaseItemAnalyzerTask(
 
     private static void ReportOwnerProgress(IProgress<double> progress, SliceState slice, int ownerCount, int ownersReached)
     {
-        if (slice.CompletedOwnerIds is { } completedOwners && ownerCount > 0)
+        if (ownerCount == 0)
         {
-            progress.Report(100.0 * completedOwners.Count / ownerCount);
+            return;
         }
-        else if (ownerCount > 0)
-        {
-            progress.Report(100.0 * ownersReached / ownerCount);
-        }
+
+        var completedOwnerCount = slice.CompletedOwnerIds?.Count ?? ownersReached;
+        progress.Report(Math.Min(99, 99.0 * completedOwnerCount / ownerCount));
     }
 
     private static bool BudgetIsExhausted(AnalysisBudget budget, SliceState slice)
@@ -1377,13 +1386,13 @@ public partial class BaseItemAnalyzerTask(
     [LoggerMessage(Level = LogLevel.Information, Message = "[Mode: {Mode}] Skipping {Name} season {Season}: analyzer action is set to None")]
     private static partial void LogSkippingNoneAction(ILogger logger, AnalysisMode mode, string name, int season);
 
-    internal readonly record struct AnalysisCursor(Guid OwnerId, Guid? SeasonKey);
+    internal readonly record struct AnalysisSliceResult(bool Complete, Guid? LastOwnerId);
 
-    internal readonly record struct AnalysisSliceResult(bool Complete, AnalysisCursor? Cursor);
-
-    private sealed class SliceState(AnalysisCursor? cursor, HashSet<Guid>? completedOwnerIds)
+    private sealed class SliceState(Guid? lastOwnerId, Dictionary<Guid, Guid?>? ownerSeasonCursors, HashSet<Guid>? completedOwnerIds)
     {
-        public AnalysisCursor? Cursor { get; set; } = cursor;
+        public Guid? LastOwnerId { get; set; } = lastOwnerId;
+
+        public Dictionary<Guid, Guid?>? OwnerSeasonCursors { get; } = ownerSeasonCursors;
 
         public int SeasonsYielded { get; set; }
 

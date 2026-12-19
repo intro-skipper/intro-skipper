@@ -10,12 +10,14 @@ namespace IntroSkipper.Helper;
 /// </summary>
 internal readonly struct AnalysisBudget
 {
-    private readonly DateTimeOffset? _deadline;
+    private readonly long _startTimestamp;
+    private readonly TimeSpan _duration;
     private readonly TimeProvider? _timeProvider;
 
-    private AnalysisBudget(DateTimeOffset? deadline, TimeProvider timeProvider)
+    private AnalysisBudget(long startTimestamp, TimeSpan duration, TimeProvider timeProvider)
     {
-        _deadline = deadline;
+        _startTimestamp = startTimestamp;
+        _duration = duration;
         _timeProvider = timeProvider;
     }
 
@@ -24,12 +26,15 @@ internal readonly struct AnalysisBudget
 
     /// <summary>Gets a value indicating whether the budget has expired.</summary>
     /// <value><see langword="true"/> when the budget has expired.</value>
-    public bool IsExhausted => _deadline is { } deadline && _timeProvider!.GetUtcNow() >= deadline;
+    public bool IsExhausted => _timeProvider is not null && _timeProvider.GetElapsedTime(_startTimestamp) >= _duration;
+
+    /// <summary>Gets a value indicating whether this budget has no time limit.</summary>
+    public bool IsUnlimited => _timeProvider is null;
 
     /// <summary>Creates a budget from the time the slice starts.</summary>
     /// <param name="minutes">The slice duration, or zero or less for no limit.</param>
-    /// <param name="timeProvider">The clock used for the deadline and expiration check.</param>
+    /// <param name="timeProvider">The monotonic clock used for the elapsed-time check.</param>
     /// <returns>The budget.</returns>
     public static AnalysisBudget FromMinutes(int minutes, TimeProvider timeProvider)
-        => minutes > 0 ? new AnalysisBudget(timeProvider.GetUtcNow().AddMinutes(minutes), timeProvider) : Unlimited;
+        => minutes > 0 ? new AnalysisBudget(timeProvider.GetTimestamp(), TimeSpan.FromMinutes(minutes), timeProvider) : Unlimited;
 }

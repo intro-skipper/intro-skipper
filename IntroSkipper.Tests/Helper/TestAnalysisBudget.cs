@@ -47,4 +47,14 @@ public sealed class TestAnalysisBudget
         time.Advance(TimeSpan.FromSeconds(1));
         Assert.True(budget.IsExhausted);
     }
+
+    [Fact]
+    public void MaximumConfiguredBudget_DoesNotOverflow()
+    {
+        var time = new FakeTimeProvider(Start);
+
+        var budget = AnalysisBudget.FromMinutes(int.MaxValue, time);
+
+        Assert.False(budget.IsExhausted);
+    }
 }

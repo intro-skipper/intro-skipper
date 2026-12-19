@@ -349,10 +349,65 @@ public sealed class TestAnalysisScheduler
         var changed = await changedRequest.Task.WaitAsync(Timeout);
         await Task.WhenAll(library, changed).WaitAsync(Timeout);
 
-        Assert.Equal(["library-slice-1", "changed-items", "library-slice-2", "library-slice-3"], h.Events);
+        Assert.Equal(
+            ["library-slice-1", "changed-items", "library-slice-2", "library-slice-3"],
+            h.Events.Where(@event => @event != "analyze"));
         Assert.True(await h.IsAnalyzedAsync(h.EpisodeId));
         Assert.True(await h.IsAnalyzedAsync(secondSeasonId, secondEpisodeId));
         Assert.True(await h.IsAnalyzedAsync(thirdSeasonId, thirdEpisodeId));
+    }
+
+    [Fact]
+    public async Task BudgetedLibraryPass_KeepsSeasonCheckpointForEachOwner()
+    {
+        await using var h = QueueHarness.Create();
+        Plugin.Instance!.Configuration.AnalysisBudgetMinutes = 1;
+        var secondSeriesId = Guid.NewGuid();
+        var secondSeasonOneId = Guid.NewGuid();
+        var secondEpisodeOneId = Guid.NewGuid();
+        var secondSeasonTwoId = Guid.NewGuid();
+        var secondEpisodeTwoId = Guid.NewGuid();
+        var firstSeasonTwoId = Guid.NewGuid();
+        var firstEpisodeTwoId = Guid.NewGuid();
+        var firstSeasonThreeId = Guid.NewGuid();
+        var firstEpisodeThreeId = Guid.NewGuid();
+        h.Items.AddRange(JellyfinItems.WithParents(
+            JellyfinItems.Episode(firstEpisodeTwoId, h.SeriesId, firstSeasonTwoId, path: h.MediaPath, episodeNumber: 1, seasonNumber: 2),
+            JellyfinItems.Episode(firstEpisodeThreeId, h.SeriesId, firstSeasonThreeId, path: h.MediaPath, episodeNumber: 1, seasonNumber: 3),
+            JellyfinItems.Episode(secondEpisodeOneId, secondSeriesId, secondSeasonOneId, path: h.MediaPath, episodeNumber: 1, seasonNumber: 1),
+            JellyfinItems.Episode(secondEpisodeTwoId, secondSeriesId, secondSeasonTwoId, path: h.MediaPath, episodeNumber: 1, seasonNumber: 2)));
+
+        var slices = 0;
+        h.VersionCheckOverride = () =>
+        {
+            h.Record($"slice-{Interlocked.Increment(ref slices)}");
+            h.Time.Advance(TimeSpan.FromMinutes(2));
+            return false;
+        };
+
+        await h.Queue.StartAsync(CancellationToken.None);
+        await h.Queue.RunLibraryAsync(new RecordingProgress(), CancellationToken.None).WaitAsync(Timeout);
+
+        Assert.Equal(5, slices);
+        Assert.True(await h.IsAnalyzedAsync(h.EpisodeId));
+        Assert.True(await h.IsAnalyzedAsync(firstSeasonTwoId, firstEpisodeTwoId));
+        Assert.True(await h.IsAnalyzedAsync(firstSeasonThreeId, firstEpisodeThreeId));
+        Assert.True(await h.IsAnalyzedAsync(secondSeasonOneId, secondEpisodeOneId));
+        Assert.True(await h.IsAnalyzedAsync(secondSeasonTwoId, secondEpisodeTwoId));
+    }
+
+    [Fact]
+    public async Task LibraryPass_RejectsAnotherRequestWhileOneIsRunning()
+    {
+        await using var h = await QueueHarness.StartAsync(gated: true);
+        var library = h.Queue.RunLibraryAsync(new RecordingProgress(), CancellationToken.None);
+        await h.Ffmpeg.Entered.Task.WaitAsync(Timeout);
+
+        await Assert.ThrowsAsync<InvalidOperationException>(
+            () => h.Queue.RunLibraryAsync(new RecordingProgress(), CancellationToken.None));
+
+        h.Ffmpeg.Gate.SetResult();
+        await library.WaitAsync(Timeout);
     }
 
     [Fact]
