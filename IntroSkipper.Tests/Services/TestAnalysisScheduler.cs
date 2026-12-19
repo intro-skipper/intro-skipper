@@ -599,8 +599,13 @@ public sealed class TestAnalysisScheduler
             {
                 VersionCheck = () =>
                 {
+                    if (VersionCheckOverride is { } versionCheckOverride)
+                    {
+                        return versionCheckOverride();
+                    }
+
                     Record("analyze");
-                    return VersionCheckOverride?.Invoke() ?? (versionCheck is null ? false : versionCheck());
+                    return versionCheck is null ? false : versionCheck();
                 },
             };
             var resolver = EntrypointTestHelpers.CreateSeasonResolver(library);
