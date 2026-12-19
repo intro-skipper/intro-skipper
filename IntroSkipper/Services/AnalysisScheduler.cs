@@ -2,8 +2,11 @@
 // SPDX-FileCopyrightText: 2026 AbandonedCart
 // SPDX-License-Identifier: GPL-3.0-only
 
+using System.Text.Json;
 using System.Threading.Channels;
+using IntroSkipper.Configuration;
 using IntroSkipper.FFmpeg;
+using IntroSkipper.Helper;
 using IntroSkipper.Manager;
 using IntroSkipper.ScheduledTasks;
 using IntroSkipper.SegmentChanges;
@@ -26,9 +29,10 @@ namespace IntroSkipper.Services;
 /// nothing absorbs it, a repeated key joins the pending scan of that key, one requested
 /// while its scan runs queues a follow-up pass, and the season is resolved when the pass
 /// starts, not when the scan was requested. A library pass (from the scheduled task)
-/// starts once the worker is free and every pending manual scan has run. It covers no
-/// pending request: changed items still run in their own pass once due, a cheap one when
-/// the library pass already analyzed them. A pass waits for the pass in flight; only the
+/// starts once the worker is free and every pending manual scan has run. A budgeted
+/// library request yields between seasons and resumes after manual scans and due changed
+/// items. Changed items stay in their own batch and are never absorbed by a library slice.
+/// A pass waits for the pass in flight; only the
 /// scheduled task's own token or shutdown cancels a running pass. Requests arriving during
 /// a pass wait for the next one. Pending requests are dropped on shutdown.
 /// </remarks>
@@ -344,21 +348,65 @@ public sealed partial class AnalysisScheduler(
         }
     }
 
-    // Under _lock. Manual scans go first, then the library pass, then changed items once
-    // their quiet period has elapsed.
+    // Under _lock. Manual scans go first. A due changed-items batch gets a turn between
+    // library slices; an initial library request still runs before changed items.
     private (Pass? Pass, DateTimeOffset? Due) Dequeue()
     {
         if (_manualScans.Count > 0)
         {
             var scan = _manualScans[0];
             _manualScans.RemoveAt(0);
-            return (new Pass(PassKind.ManualScan, scan.Key, cancellationToken => RunScanAsync(scan.Key, cancellationToken), scan.Completions, null, CancellationToken.None), null);
+            return (new Pass(
+                PassKind.ManualScan,
+                scan.Key,
+                async cancellationToken =>
+                {
+                    await RunScanAsync(scan.Key, cancellationToken).ConfigureAwait(false);
+                    return new BaseItemAnalyzerTask.AnalysisSliceResult(true, null);
+                },
+                scan.Completions,
+                null,
+                null,
+                null,
+                CancellationToken.None), null);
+        }
+
+        if (_libraryRequest is { IsContinuation: true } && ChangedItemsAreDue(out _))
+        {
+            return DequeueChangedItems();
         }
 
         if (_libraryRequest is { } library)
         {
             _libraryRequest = null;
-            return (new Pass(PassKind.Library, null, cancellationToken => _analyzer.AnalyzeItemsAsync(library.Progress, cancellationToken), [library.Completion], null, library.CancellationToken), null);
+            library.IsContinuation = false;
+            var configurationSignature = CurrentConfigurationSignature();
+            if (library.ConfigurationSignature is null)
+            {
+                library.ConfigurationSignature = configurationSignature;
+            }
+            else if (library.ConfigurationSignature != configurationSignature)
+            {
+                library.Cursor = null;
+                library.CompletedOwners.Clear();
+                library.ConfigurationSignature = configurationSignature;
+            }
+
+            var budget = AnalysisBudget.FromMinutes(Plugin.Instance?.Configuration.AnalysisBudgetMinutes ?? 0, _timeProvider);
+            return (new Pass(
+                PassKind.Library,
+                null,
+                async cancellationToken => await _analyzer.AnalyzeItemsSliceAsync(
+                    library.Progress,
+                    cancellationToken,
+                    budget: budget,
+                    cursor: library.Cursor,
+                    completedOwnerIds: library.CompletedOwners).ConfigureAwait(false),
+                [library.Completion],
+                null,
+                library,
+                configurationSignature,
+                library.CancellationToken), null);
         }
 
         if (_changedCompletion is not { } changed)
@@ -366,17 +414,43 @@ public sealed partial class AnalysisScheduler(
             return (null, null);
         }
 
-        var due = _lastChange + QuietPeriod;
-        if (_timeProvider.GetUtcNow() < due)
+        if (!ChangedItemsAreDue(out var due))
         {
             return (null, due);
         }
 
+        return DequeueChangedItems();
+    }
+
+    private bool ChangedItemsAreDue(out DateTimeOffset due)
+    {
+        due = _lastChange + QuietPeriod;
+        return _changedCompletion is not null && _timeProvider.GetUtcNow() >= due;
+    }
+
+    private (Pass? Pass, DateTimeOffset? Due) DequeueChangedItems()
+    {
+        var changed = _changedCompletion!;
         var itemIds = _changedItems.ToHashSet();
         _changedItems.Clear();
         _changedCompletion = null;
-        return (new Pass(PassKind.ChangedItems, null, cancellationToken => _analyzer.AnalyzeItemsAsync(NoProgress, cancellationToken, itemIds), [changed], itemIds, CancellationToken.None), null);
+        return (new Pass(
+            PassKind.ChangedItems,
+            null,
+            async cancellationToken =>
+            {
+                await _analyzer.AnalyzeItemsAsync(NoProgress, cancellationToken, itemIds).ConfigureAwait(false);
+                return new BaseItemAnalyzerTask.AnalysisSliceResult(true, null);
+            },
+            [changed],
+            itemIds,
+            null,
+            null,
+            CancellationToken.None), null);
     }
+
+    private static string CurrentConfigurationSignature()
+        => JsonSerializer.Serialize(Plugin.Instance?.Configuration ?? new PluginConfiguration());
 
     // Waits for a request, or until the pending changed items are due, whichever is first.
     private async Task WaitForWorkAsync(DateTimeOffset? due, CancellationToken stoppingToken)
@@ -411,9 +485,10 @@ public sealed partial class AnalysisScheduler(
         LogPassStarting(_logger, pass.Kind);
         var outcome = PassOutcome.Completed;
         Exception? failure = null;
+        BaseItemAnalyzerTask.AnalysisSliceResult? sliceResult = null;
         try
         {
-            await pass.Run(cancellationToken).ConfigureAwait(false);
+            sliceResult = await pass.Run(cancellationToken).ConfigureAwait(false);
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
@@ -428,6 +503,9 @@ public sealed partial class AnalysisScheduler(
         }
 
         var retryChangedItems = pass.ChangedItemIds is not null && failure is FFmpegCapabilityCheckInconclusiveException;
+        var configurationChanged = pass.LibraryRequest is not null && pass.ConfigurationSignature != CurrentConfigurationSignature();
+        var deferLibrarySlice = pass.LibraryRequest is not null && outcome is PassOutcome.Completed && (sliceResult is { Complete: false } || configurationChanged);
+        var libraryRequeued = false;
 
         // The pass is over before its handles complete, so whoever awaits one sees the
         // queue idle, and a manual scan's result is recorded first, so a poll that finds
@@ -436,6 +514,24 @@ public sealed partial class AnalysisScheduler(
         lock (_lock)
         {
             _running = null;
+            if (deferLibrarySlice && !_stopped && !pass.CancellationToken.IsCancellationRequested)
+            {
+                if (configurationChanged)
+                {
+                    pass.LibraryRequest!.Cursor = null;
+                    pass.LibraryRequest.CompletedOwners.Clear();
+                    pass.LibraryRequest.ConfigurationSignature = CurrentConfigurationSignature();
+                }
+                else
+                {
+                    pass.LibraryRequest!.Cursor = sliceResult!.Value.Cursor;
+                }
+
+                pass.LibraryRequest.IsContinuation = true;
+                _libraryRequest = pass.LibraryRequest;
+                libraryRequeued = true;
+            }
+
             if (retryChangedItems && !_stopped)
             {
                 _changedItems.UnionWith(pass.ChangedItemIds!);
@@ -454,6 +550,13 @@ public sealed partial class AnalysisScheduler(
                     _failedScans.Remove(key);
                 }
             }
+        }
+
+        if (libraryRequeued)
+        {
+            LogLibrarySliceYielded(_logger);
+            Wake();
+            return;
         }
 
         foreach (var completion in pass.Completions)
@@ -515,18 +618,38 @@ public sealed partial class AnalysisScheduler(
     [LoggerMessage(Level = LogLevel.Information, Message = "Analysis queue stopped; {Count} pending requests dropped")]
     private static partial void LogStoppedWithPendingRequests(ILogger logger, int count);
 
+    [LoggerMessage(Level = LogLevel.Information, Message = "Library analysis yielded between seasons; the same request will resume after queued work")]
+    private static partial void LogLibrarySliceYielded(ILogger logger);
+
     private sealed record ManualScan(Guid Key, List<TaskCompletionSource> Completions);
 
-    private sealed record LibraryRequest(IProgress<double> Progress, TaskCompletionSource Completion, CancellationToken CancellationToken);
+    private sealed class LibraryRequest(IProgress<double> progress, TaskCompletionSource completion, CancellationToken cancellationToken)
+    {
+        public IProgress<double> Progress { get; } = progress;
+
+        public TaskCompletionSource Completion { get; } = completion;
+
+        public CancellationToken CancellationToken { get; } = cancellationToken;
+
+        public BaseItemAnalyzerTask.AnalysisCursor? Cursor { get; set; }
+
+        public HashSet<Guid> CompletedOwners { get; } = [];
+
+        public string? ConfigurationSignature { get; set; }
+
+        public bool IsContinuation { get; set; }
+    }
 
     // What the worker runs. Kind names it in the log; ScanKey is set for a manual scan so
     // the status can report the key running and a failure is remembered against it.
     private sealed record Pass(
         PassKind Kind,
         Guid? ScanKey,
-        Func<CancellationToken, Task> Run,
+        Func<CancellationToken, Task<BaseItemAnalyzerTask.AnalysisSliceResult>> Run,
         List<TaskCompletionSource> Completions,
         HashSet<Guid>? ChangedItemIds,
+        LibraryRequest? LibraryRequest,
+        string? ConfigurationSignature,
         CancellationToken CancellationToken);
 }
 

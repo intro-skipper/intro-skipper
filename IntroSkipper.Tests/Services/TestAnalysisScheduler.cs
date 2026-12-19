@@ -308,6 +308,49 @@ public sealed class TestAnalysisScheduler
     }
 
     [Fact]
+    public async Task BudgetedLibraryPass_YieldsBetweenSeasons_AndGivesDueChangedItemsTheNextTurn()
+    {
+        await using var h = QueueHarness.Create();
+        Plugin.Instance!.Configuration.AnalysisBudgetMinutes = 1;
+        var secondEpisodeId = Guid.NewGuid();
+        var secondSeasonId = Guid.NewGuid();
+        h.Items.AddRange(JellyfinItems.WithParents(
+            JellyfinItems.Episode(secondEpisodeId, h.SeriesId, secondSeasonId, path: h.MediaPath, episodeNumber: 1, seasonNumber: 2)));
+
+        var changedRequest = new TaskCompletionSource<Task>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var check = 0;
+        h.Ffmpeg.VersionCheck = () =>
+        {
+            switch (Interlocked.Increment(ref check))
+            {
+                case 1:
+                    h.Record("library-slice-1");
+                    h.Time.Advance(TimeSpan.FromMinutes(2));
+                    changedRequest.TrySetResult(h.Queue.ItemChangedAsync(secondEpisodeId));
+                    h.Time.Advance(AnalysisScheduler.QuietPeriod);
+                    break;
+                case 2:
+                    h.Record("changed-items");
+                    break;
+                default:
+                    h.Record("library-slice-2");
+                    break;
+            }
+
+            return false;
+        };
+
+        await h.Queue.StartAsync(CancellationToken.None);
+        var library = h.Queue.RunLibraryAsync(new RecordingProgress(), CancellationToken.None);
+        var changed = await changedRequest.Task.WaitAsync(Timeout);
+        await Task.WhenAll(library, changed).WaitAsync(Timeout);
+
+        Assert.Equal(["library-slice-1", "changed-items", "library-slice-2"], h.Events);
+        Assert.True(await h.IsAnalyzedAsync(h.EpisodeId));
+        Assert.True(await h.IsAnalyzedAsync(secondSeasonId, secondEpisodeId));
+    }
+
+    [Fact]
     public async Task LibraryPass_Cancellation_StopsOnlyThatPass()
     {
         await using var h = await QueueHarness.StartAsync(gated: true);
@@ -631,8 +674,11 @@ public sealed class TestAnalysisScheduler
         }
 
         public async Task<bool> IsAnalyzedAsync(Guid episodeId)
+            => await IsAnalyzedAsync(SeasonId, episodeId);
+
+        public async Task<bool> IsAnalyzedAsync(Guid seasonId, Guid episodeId)
         {
-            var snapshot = await Segments.Database.GetSeasonQueueSnapshotAsync(SeasonId, [episodeId]);
+            var snapshot = await Segments.Database.GetSeasonQueueSnapshotAsync(seasonId, [episodeId]);
             return snapshot.AnalysisRecords.ContainsKey((episodeId, AnalysisMode.Introduction));
         }
 

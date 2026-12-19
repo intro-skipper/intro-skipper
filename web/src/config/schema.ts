@@ -550,6 +550,14 @@ export const configSchema = {
         description:
             "Kill a fingerprint or detection scan that runs longer than this. Raise it for high-bitrate media on slow disks. 0 disables the limit.",
     },
+    AnalysisBudgetMinutes: {
+        kind: "number",
+        label: "Library analysis slice (minutes)",
+        min: 0,
+        step: 1,
+        description:
+            "Yield between seasons during a full library analysis after this many minutes. The scheduler resumes fairly after manual scans and due changed-item work. One season always finishes, so a long season can exceed the limit. Manual scans and changed-item passes are not limited. 0 disables slicing.",
+    },
     CacheCompressionLevel: {
         kind: "select",
         label: "Cache Compression Level",
