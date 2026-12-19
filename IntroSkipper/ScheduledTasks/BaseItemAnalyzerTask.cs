@@ -242,6 +242,7 @@ public partial class BaseItemAnalyzerTask(
                 {
                     yielded++;
                     slice.Cursor = new AnalysisCursor(owner.Id, season.Key);
+                    slice.SeasonsYielded++;
                     yield return season;
                 }
             }
@@ -275,7 +276,7 @@ public partial class BaseItemAnalyzerTask(
 
     private static bool BudgetIsExhausted(AnalysisBudget budget, SliceState slice)
     {
-        if (budget.IsExhausted && slice.Cursor is not null)
+        if (budget.IsExhausted && slice.SeasonsYielded > 0)
         {
             slice.BudgetExhausted = true;
             return true;
@@ -1383,6 +1384,8 @@ public partial class BaseItemAnalyzerTask(
     private sealed class SliceState(AnalysisCursor? cursor, HashSet<Guid>? completedOwnerIds)
     {
         public AnalysisCursor? Cursor { get; set; } = cursor;
+
+        public int SeasonsYielded { get; set; }
 
         public bool BudgetExhausted { get; set; }
 

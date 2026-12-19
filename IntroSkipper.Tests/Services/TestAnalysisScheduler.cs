@@ -314,8 +314,11 @@ public sealed class TestAnalysisScheduler
         Plugin.Instance!.Configuration.AnalysisBudgetMinutes = 1;
         var secondEpisodeId = Guid.NewGuid();
         var secondSeasonId = Guid.NewGuid();
+        var thirdEpisodeId = Guid.NewGuid();
+        var thirdSeasonId = Guid.NewGuid();
         h.Items.AddRange(JellyfinItems.WithParents(
-            JellyfinItems.Episode(secondEpisodeId, h.SeriesId, secondSeasonId, path: h.MediaPath, episodeNumber: 1, seasonNumber: 2)));
+            JellyfinItems.Episode(secondEpisodeId, h.SeriesId, secondSeasonId, path: h.MediaPath, episodeNumber: 1, seasonNumber: 2),
+            JellyfinItems.Episode(thirdEpisodeId, h.SeriesId, thirdSeasonId, path: h.MediaPath, episodeNumber: 1, seasonNumber: 3)));
 
         var changedRequest = new TaskCompletionSource<Task>(TaskCreationOptions.RunContinuationsAsynchronously);
         var check = 0;
@@ -333,7 +336,8 @@ public sealed class TestAnalysisScheduler
                     h.Record("changed-items");
                     break;
                 default:
-                    h.Record("library-slice-2");
+                    h.Record($"library-slice-{check - 1}");
+                    h.Time.Advance(TimeSpan.FromMinutes(2));
                     break;
             }
 
@@ -345,9 +349,10 @@ public sealed class TestAnalysisScheduler
         var changed = await changedRequest.Task.WaitAsync(Timeout);
         await Task.WhenAll(library, changed).WaitAsync(Timeout);
 
-        Assert.Equal(["library-slice-1", "changed-items", "library-slice-2"], h.Events);
+        Assert.Equal(["library-slice-1", "changed-items", "library-slice-2", "library-slice-3"], h.Events);
         Assert.True(await h.IsAnalyzedAsync(h.EpisodeId));
         Assert.True(await h.IsAnalyzedAsync(secondSeasonId, secondEpisodeId));
+        Assert.True(await h.IsAnalyzedAsync(thirdSeasonId, thirdEpisodeId));
     }
 
     [Fact]
