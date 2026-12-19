@@ -206,14 +206,14 @@ public partial class BaseItemAnalyzerTask(
         foreach (var owner in orderedOwners)
         {
             ownerIndex++;
-            if (BudgetIsExhausted(budget, slice))
-            {
-                yield break;
-            }
-
             if (slice.CompletedOwnerIds?.Contains(owner.Id) == true)
             {
                 continue;
+            }
+
+            if (BudgetIsExhausted(budget, slice))
+            {
+                yield break;
             }
 
             ReportOwnerProgress(progress, slice, owners.Count, ownerIndex);
