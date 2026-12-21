@@ -365,6 +365,69 @@ public sealed class TestSkipMeIntegration
     }
 
     [Theory]
+    [InlineData(AnalysisMode.Introduction, MediaSegmentType.Intro)]
+    [InlineData(AnalysisMode.Credits, MediaSegmentType.Outro)]
+    [InlineData(AnalysisMode.Recap, MediaSegmentType.Recap)]
+    [InlineData(AnalysisMode.Preview, MediaSegmentType.Preview)]
+    [InlineData(AnalysisMode.Commercial, MediaSegmentType.Commercial)]
+    public async Task ChangedSnapshot_PreservesIdsForUnchangedRanges(AnalysisMode mode, MediaSegmentType type)
+    {
+        using var scope = EntrypointTestHelpers.CreatePluginScope(new PluginConfiguration());
+        using var db = new TempSegmentDb();
+        var episode = Episode();
+        var unchanged = Dto(episode, type, 10, 30);
+        episode.SkipMe = new SkipMeSnapshot(episode.EpisodeId, episode.Duration, [unchanged, Dto(episode, type, 60, 90)]);
+        var task = Task(db.Database);
+        await task.AnalyzeItemsAsync([episode], mode, AnalyzerAction.Default, false, CancellationToken.None);
+        var original = await db.Database.GetSegmentsAsync(episode.EpisodeId);
+        var retained = Assert.Single(original, row => row.StartTicks == unchanged.StartTicks);
+        var replaced = Assert.Single(original, row => row.Id != retained.Id);
+
+        episode.SkipMe = new SkipMeSnapshot(episode.EpisodeId, episode.Duration,
+            [unchanged, Dto(episode, type, 60, 100), Dto(episode, type, 120, 150)]);
+        episode.SetAnalyzed(mode, EpisodeState.NotAnalyzed);
+        var snapshot = await db.Database.GetSeasonQueueSnapshotAsync(episode.SeasonId, [episode.EpisodeId]);
+        new QueueVerifier(Plugin.Instance!.Configuration, [mode], snapshot, false, new SeasonHashInputs(string.Empty)).Classify(episode);
+        Assert.Equal(EpisodeState.NotAnalyzed, episode.GetAnalyzed(mode));
+        await task.AnalyzeItemsAsync([episode], mode, AnalyzerAction.Default, false, CancellationToken.None);
+
+        var current = await db.Database.GetSegmentsAsync(episode.EpisodeId);
+        Assert.Equal(3, current.Count);
+        Assert.Equal(retained.Id, Assert.Single(current, row => row.StartTicks == unchanged.StartTicks).Id);
+        Assert.DoesNotContain(current, row => row.Id == replaced.Id);
+        Assert.Equal(episode.SkipMe.GetSegments(mode), current.OrderBy(row => row.StartTicks).Select(row => (row.StartTicks, row.EndTicks)));
+        Assert.All(current, row =>
+        {
+            Assert.Equal(SegmentSource.SkipMe, row.Source);
+            Assert.Equal(episode.AnalysisConfigHash, row.ConfigHash);
+            Assert.NotEqual(retained.ConfigHash, row.ConfigHash);
+        });
+    }
+
+    [Fact]
+    public async Task SuppressedChangedSnapshot_StillCleansStaleRangesAndSettlesEmpty()
+    {
+        using var scope = EntrypointTestHelpers.CreatePluginScope(new PluginConfiguration());
+        using var db = new TempSegmentDb();
+        var episode = Episode();
+        var suppressed = Dto(episode, MediaSegmentType.Intro, 100, 160);
+        episode.SkipMe = new SkipMeSnapshot(episode.EpisodeId, episode.Duration,
+            [Dto(episode, MediaSegmentType.Intro, 10, 60), suppressed]);
+        var task = Task(db.Database);
+        await task.AnalyzeItemsAsync([episode], AnalysisMode.Introduction, AnalyzerAction.Default, false, CancellationToken.None);
+        var row = Assert.Single(await db.Database.GetSegmentsAsync(episode.EpisodeId), segment => segment.StartTicks == suppressed.StartTicks);
+        await db.Database.DeleteSegmentAsync(episode.EpisodeId, row.Id);
+
+        episode.SkipMe = new SkipMeSnapshot(episode.EpisodeId, episode.Duration, [suppressed]);
+        episode.SetAnalyzed(AnalysisMode.Introduction, EpisodeState.NotAnalyzed);
+        await task.AnalyzeItemsAsync([episode], AnalysisMode.Introduction, AnalyzerAction.Default, false, CancellationToken.None);
+
+        Assert.Empty(await db.Database.GetSegmentsAsync(episode.EpisodeId));
+        Assert.Equal(EpisodeState.NoSegments, episode.GetAnalyzed(AnalysisMode.Introduction));
+        Assert.Equal(SegmentState.Suppressed, Assert.Single(await db.Database.GetSegmentsAsync(episode.EpisodeId, includeSuppressed: true)).State);
+    }
+
+    [Theory]
     [InlineData(AnalysisMode.Recap, MediaSegmentType.Recap, SegmentSource.Chapter)]
     [InlineData(AnalysisMode.Recap, MediaSegmentType.Recap, SegmentSource.Subtitle)]
     [InlineData(AnalysisMode.Preview, MediaSegmentType.Preview, SegmentSource.Chapter)]

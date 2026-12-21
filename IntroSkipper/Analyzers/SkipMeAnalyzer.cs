@@ -26,9 +26,6 @@ internal sealed class SkipMeAnalyzer(IntroSkipperDatabase database) : IMediaFile
                 continue;
             }
 
-            await database.CleanStaleAutomaticSegmentsAsync(
-                [episode.EpisodeId], mode, episode.AnalysisConfigHash, cancellationToken).ConfigureAwait(false);
-
             if (mode == AnalysisMode.Preview)
             {
                 await database.ClearCreditsDerivedPreviewsAsync([episode.EpisodeId], cancellationToken).ConfigureAwait(false);
@@ -40,6 +37,8 @@ internal sealed class SkipMeAnalyzer(IntroSkipperDatabase database) : IMediaFile
                 episode.SkipMe.GetSegments(mode),
                 episode.AnalysisConfigHash,
                 cancellationToken).ConfigureAwait(false);
+            await database.CleanStaleAutomaticSegmentsAsync(
+                [episode.EpisodeId], mode, episode.AnalysisConfigHash, cancellationToken).ConfigureAwait(false);
             var hasSegments = written > 0 || (await database.GetSegmentsAsync(episode.EpisodeId, cancellationToken: cancellationToken).ConfigureAwait(false))
                 .Any(segment => segment.Type == mode);
             episode.SetAnalyzed(mode, hasSegments ? EpisodeState.Analyzed : EpisodeState.NoSegments);
