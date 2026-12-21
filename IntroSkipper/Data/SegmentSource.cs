@@ -1,5 +1,5 @@
-// SPDX-FileCopyrightText: 2026 rlauuzo
 // SPDX-FileCopyrightText: 2026 AbandonedCart
+// SPDX-FileCopyrightText: 2026 rlauuzo
 // SPDX-License-Identifier: GPL-3.0-only
 
 namespace IntroSkipper.Data;
@@ -48,7 +48,17 @@ public enum SegmentSource
     Combined = 6,
 
     /// <summary>
-    /// Supplied by the optional SkipMe analyzer, without local boundary adjustments.
+    /// Detected from keyframe visuals: credits on a near-uniform low-saturation card.
     /// </summary>
-    SkipMe = 7
+    KeyframeVisuals = 7,
+
+    /// <summary>
+    /// Detected from a matching text subtitle cue.
+    /// </summary>
+    Subtitle = 8,
+
+    /// <summary>
+    /// Supplied by the optional SkipMe integration, without local boundary adjustments.
+    /// </summary>
+    SkipMe = 9
 }

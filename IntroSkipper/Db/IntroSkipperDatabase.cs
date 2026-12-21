@@ -8,7 +8,14 @@ using Microsoft.Extensions.Logging;
 namespace IntroSkipper.Db;
 
 /// <summary>
-/// Default implementation of <see cref="IIntroSkipperDatabase"/>.
+/// Cohesive facade over the segment database (<c>introskipper-v2.db</c>).
+/// Owns every read and write against <see cref="IntroSkipperDbContext"/> — segments,
+/// season state, disabled items and database maintenance — as well as the database lifecycle
+/// (EF migrations, one-time legacy import and salvage rebuild).
+/// All domain rules that guard writes (user-provided precedence, tombstone
+/// suppression, credits/intro overlap) live inside this facade; callers never see a
+/// <c>DbContext</c>. Boundaries are ticks internally; analysis writes accept seconds
+/// because analyzers work in seconds.
 /// The implementation is split across partial class files by concern:
 /// <list type="bullet">
 /// <item><description><c>IntroSkipperDatabase.cs</c> — lifecycle (initialization gate, migrations, legacy import, rebuild).</description></item>
@@ -20,8 +27,10 @@ namespace IntroSkipper.Db;
 /// </list>
 /// The facade is stateless apart from the retryable initialization gate: every operation
 /// creates a fresh <see cref="IntroSkipperDbContext"/> from the injected factory.
+/// One instance serves a database file per process, and the plugin registers it as a
+/// singleton.
 /// </summary>
-internal sealed partial class IntroSkipperDatabase : IIntroSkipperDatabase
+public sealed partial class IntroSkipperDatabase
 {
     private readonly IDbContextFactory<IntroSkipperDbContext> _contextFactory;
     private readonly ILogger _logger;
@@ -46,16 +55,36 @@ internal sealed partial class IntroSkipperDatabase : IIntroSkipperDatabase
         _initialization = new RetryableInitializationGate(() => Task.Run(InitializeCoreAsync));
     }
 
-    /// <inheritdoc/>
+    /// <summary>
+    /// Ensures the database is initialized (EF migrations + one-time legacy import).
+    /// Concurrent callers share one attempt and successful initialization is cached.
+    /// A failed attempt propagates to its callers and the next operation retries before
+    /// touching the database, so calling this method eagerly is an optimization, not a requirement.
+    /// </summary>
+    /// <returns>A <see cref="Task"/> that completes when initialization has finished.</returns>
     /// <remarks>
     /// Every public data operation awaits this first, which guarantees that no query can
     /// observe the database before EF migrations and the one-time legacy import have
-    /// completed regardless of whether the eager initializer (hosted service) has already run.
+    /// completed.
     /// </remarks>
     public Task InitializeAsync()
         => _initialization.AwaitValueAsync(ex => LogDatabaseInitializationError(_logger, ex));
 
-    /// <inheritdoc/>
+    /// <summary>
+    /// Rebuilds the database while attempting to preserve segments, season state,
+    /// analysis records, disabled items and the legacy-import marker. Runs even when
+    /// initialization fails (it recreates the schema itself), so a database whose
+    /// migrations no longer apply can still be recovered. A readable file is replaced in one
+    /// SQLite transaction, so open connections are never cut off and a failed rebuild
+    /// changes nothing.
+    /// </summary>
+    /// <param name="forceCleanOnBackupFailure">
+    /// When <c>true</c> and the backup read fails, the file is recreated with only the tables read before the failure.
+    /// When <c>false</c>, the rebuild aborts to avoid data loss.
+    /// </param>
+    /// <param name="cancellationToken">Cancellation token.</param>
+    /// <returns>A <see cref="Task"/> representing the asynchronous operation.</returns>
+    /// <exception cref="DatabaseRebuildBackupException">The backup read failed and <paramref name="forceCleanOnBackupFailure"/> is <c>false</c>; the database file is untouched.</exception>
     public async Task RebuildDatabaseAsync(bool forceCleanOnBackupFailure = false, CancellationToken cancellationToken = default)
     {
         try
@@ -64,23 +93,52 @@ internal sealed partial class IntroSkipperDatabase : IIntroSkipperDatabase
         }
         catch (Exception ex)
         {
-            // Rebuild exists to recover from exactly this state — a database whose
-            // migrations fail — so a failed gate must not make it unreachable. The
-            // rebuild migrates the recreated file itself, and the failed attempt was
-            // already reset, so the next operation re-initializes against the result.
+            // Rebuild exists to recover from exactly this state, a database whose
+            // migrations fail, so a failed gate must not make it unreachable.
             LogRebuildingWithoutInitialization(_logger, ex);
         }
 
         using var db = _contextFactory.CreateDbContext();
-        await db.RebuildDatabaseAsync(_contextFactory.CreateDbContext, forceCleanOnBackupFailure, cancellationToken).ConfigureAwait(false);
+        await db.RebuildDatabaseAsync(forceCleanOnBackupFailure, cancellationToken).ConfigureAwait(false);
     }
 
     private async Task InitializeCoreAsync()
     {
         using var db = _contextFactory.CreateDbContext();
+        await ClearStaleMigrationLockAsync(db).ConfigureAwait(false);
         await db.Database.MigrateAsync().ConfigureAwait(false);
         await SqlitePragmas.EnforceWalAsync(db.Database).ConfigureAwait(false);
         await ImportLegacyDatabaseAsync(db).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Deletes a migration lock row left behind by a migration that is no longer running:
+    /// one in a process that died while holding it, or an earlier attempt in this process
+    /// that failed without releasing it. EF Core's SQLite provider takes this lock on every
+    /// <c>MigrateAsync</c>, pending migrations or not, and waits for it without a timeout or
+    /// a log line, so one stale row would hang initialization, and every operation behind
+    /// it, forever. No migration that could own a row is still running. Only the Jellyfin
+    /// process opens this database, one instance serves the file, the gate runs one attempt
+    /// at a time, and only initialization migrates the file.
+    /// </summary>
+    private async Task ClearStaleMigrationLockAsync(IntroSkipperDbContext db)
+    {
+        var lockTableExists = await db.Database
+            .SqlQuery<int>($"""SELECT COUNT(*) AS "Value" FROM sqlite_master WHERE type = 'table' AND name = '__EFMigrationsLock'""")
+            .SingleAsync()
+            .ConfigureAwait(false) > 0;
+        if (!lockTableExists)
+        {
+            return;
+        }
+
+        var cleared = await db.Database
+            .ExecuteSqlRawAsync("""DELETE FROM "__EFMigrationsLock" """)
+            .ConfigureAwait(false);
+        if (cleared > 0)
+        {
+            LogStaleMigrationLockCleared(_logger);
+        }
     }
 
     /// <summary>
@@ -134,6 +192,9 @@ internal sealed partial class IntroSkipperDatabase : IIntroSkipperDatabase
     [LoggerMessage(Level = LogLevel.Warning, Message = "Database initialization failed; the next database operation will retry")]
     private static partial void LogDatabaseInitializationError(ILogger logger, Exception exception);
 
+    [LoggerMessage(Level = LogLevel.Warning, Message = "Cleared a stale migration lock left by an interrupted migration")]
+    private static partial void LogStaleMigrationLockCleared(ILogger logger);
+
     [LoggerMessage(Level = LogLevel.Warning, Message = "Database initialization failed; proceeding with the requested rebuild, which recreates the schema")]
     private static partial void LogRebuildingWithoutInitialization(ILogger logger, Exception exception);
 
@@ -146,7 +207,7 @@ internal sealed partial class IntroSkipperDatabase : IIntroSkipperDatabase
     [LoggerMessage(Level = LogLevel.Debug, Message = "Skipping credits for episode {EpisodeId}: detected segment overlaps with introduction")]
     private static partial void LogCreditsOverlapWithIntro(ILogger logger, Guid episodeId);
 
-    [LoggerMessage(Level = LogLevel.Debug, Message = "Skipping automatic {Mode} segment for item {ItemId}: overlaps a segment the user deleted")]
+    [LoggerMessage(Level = LogLevel.Debug, Message = "Skipping automatic {Mode} segment for item {ItemId}: lies within a segment the user deleted")]
     private static partial void LogAutoSegmentSuppressedByTombstone(ILogger logger, Data.AnalysisMode mode, Guid itemId);
 
     [LoggerMessage(Level = LogLevel.Debug, Message = "Skipping automatic {Mode} segment for item {ItemId}: overlaps a user-provided segment")]

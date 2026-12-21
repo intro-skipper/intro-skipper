@@ -4,10 +4,11 @@
     "private": true,
     "type": "module",
     "scripts": {
-        "build": "tsc && vite build"
+        "build": "tsc && vite build",
+        "test": "node --experimental-strip-types --test test/season-overrides.test.mjs test/erase-api.test.mjs test/config-validation.test.mjs"
     },
     "devDependencies": {
         "typescript": "~6.0.3",
-        "vite": "^8.0.16"
+        "vite": "^8.1.6"
     }
 }

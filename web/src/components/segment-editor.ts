@@ -1,7 +1,8 @@
 import { el } from "./dom.ts";
 import { confirmDialog } from "./confirm-dialog.ts";
-import { createStatusMessage } from "./async-feedback.ts";
+import { createStatusMessage, type StatusState } from "./async-feedback.ts";
 import { parseTimeInput, formatTimeInput } from "../utils.ts";
+import { abortable, ignoreAbort, isAbortError } from "../lifecycle.ts";
 import * as api from "../store/api.ts";
 import type { SegmentDto, SegmentType } from "../types.ts";
 
@@ -35,6 +36,10 @@ export function sourceBadgeText(segment: SegmentDto): string {
             return "derived";
         case "Combined":
             return "combined";
+        case "KeyframeVisuals":
+            return "card";
+        case "Subtitle":
+            return "subtitle";
         default:
             return segment.Source.toLowerCase();
     }
@@ -65,16 +70,18 @@ function readRange(
     return { start, end };
 }
 
+/** `signal` is the editor's lifetime; a mutation in flight when it aborts is abandoned. */
 export function segmentEditor(opts: {
     itemId: string;
     initialSegments: SegmentDto[];
     onChanged: (segments: SegmentDto[]) => void;
-}): { container: HTMLElement; isDirty: () => boolean; destroy: () => void } {
+    signal: AbortSignal;
+}): { container: HTMLElement; isDirty: () => boolean } {
+    const { signal } = opts;
     const container = el("div", { className: "ts-segment-editor" });
-    const rowsEl = el("div");
-    const status = createStatusMessage({ className: "ts-segment-status", display: "block" });
+    const rowsEl = el("div", { className: "ts-segment-rows" });
+    const status = createStatusMessage("ts-segment-status");
 
-    let destroyed = false;
     let busy = false;
     // Last rendered segment list; used to compute a local fallback view when a
     // post-mutation reload fails.
@@ -83,17 +90,19 @@ export function segmentEditor(opts: {
     // differ from the rendered segment (or, for the add row, hold typed input).
     let dirtyChecks: Array<() => boolean> = [];
 
-    function setStatus(msg: string, color = "var(--is-text-muted)"): void {
-        if (destroyed) return;
-        status.show(msg, color);
+    function setStatus(msg: string, state?: StatusState): void {
+        status.show(msg, state);
     }
 
     // Serializes mutations: while one is in flight, further clicks are ignored.
+    // An abort mid-mutation is the editor going away, not a failure.
     async function withBusy(fn: () => Promise<void>): Promise<void> {
         if (busy) return;
         busy = true;
         try {
             await fn();
+        } catch (err) {
+            if (!isAbortError(err)) throw err;
         } finally {
             busy = false;
         }
@@ -110,17 +119,16 @@ export function segmentEditor(opts: {
         fallback: SegmentDto[],
         overlap?: { type: SegmentType; start: number; end: number; excludeId?: string },
     ): Promise<void> {
-        const result = await api.getEpisodeSegments(opts.itemId);
-        if (destroyed) return;
-        const segments = result.ok ? (result.data ?? []) : fallback;
+        const result = await api.getEpisodeSegments(opts.itemId, signal);
+        const segments = result.ok ? result.data : fallback;
         renderRows(segments);
         opts.onChanged(segments);
         if (result.ok) {
-            setStatus(successMessage + overlapWarning(segments, overlap), "var(--is-success)");
+            setStatus(successMessage + overlapWarning(segments, overlap), "success");
         } else {
             setStatus(
                 successMessage + " Reloading failed; showing the unverified local result.",
-                "var(--is-error)",
+                "error",
             );
         }
     }
@@ -144,47 +152,52 @@ export function segmentEditor(opts: {
 
     function buildRow(segment: SegmentDto): HTMLElement {
         const row = el("div", { className: "ts-segment-row" + (segment.Suppressed ? " suppressed" : "") });
-        const label = MODE_OPTIONS.find((m) => m.value === segment.Type)?.label ?? segment.Type;
-        row.append(el("span", { className: "ts-segment-mode" }, label));
+        const typeSelect = el("select", { className: "ts-segment-select" });
+        for (const mode of MODE_OPTIONS) {
+            typeSelect.append(el("option", { value: mode.value }, mode.label));
+        }
+        typeSelect.value = segment.Type;
+        typeSelect.setAttribute("aria-label", "Segment type");
 
         const startInput = el("input", {
             className: "ts-segment-input",
             type: "text",
             value: formatTimeInput(segment.Start),
         });
-        startInput.setAttribute("aria-label", label + " start");
+        startInput.setAttribute("aria-label", "Segment start");
         const endInput = el("input", {
             className: "ts-segment-input",
             type: "text",
             value: formatTimeInput(segment.End),
         });
-        endInput.setAttribute("aria-label", label + " end");
+        endInput.setAttribute("aria-label", "Segment end");
 
         const badge = el("span", { className: "ts-pill-source" }, sourceBadgeText(segment));
         const errorEl = el("span", { className: "ts-segment-error" });
 
         if (segment.Suppressed) {
+            typeSelect.disabled = true;
             startInput.disabled = true;
             endInput.disabled = true;
             const restoreBtn = el("button", { className: "ts-segment-btn", type: "button" }, "Restore");
             restoreBtn.addEventListener("click", () => withBusy(async () => {
-                const response = await api.restoreEpisodeSegment(opts.itemId, segment.Id);
-                if (destroyed) return;
+                const response = await api.restoreEpisodeSegment(opts.itemId, segment.Id, signal);
                 if (response.ok) {
                     const next = current.map((s) =>
                         s.Id === segment.Id ? { ...s, Suppressed: false } : s,
                     );
                     await reloadAfterMutation("Segment restored.", next);
                 } else {
-                    setStatus(response.error ?? "Failed to restore segment", "var(--is-error)");
+                    setStatus(response.error, "error");
                 }
             }));
-            row.append(startInput, endInput, badge, el("span", { className: "ts-segment-hint" }, "hidden"), restoreBtn, errorEl);
+            row.append(typeSelect, startInput, endInput, badge, el("span", { className: "ts-segment-hint" }, "hidden"), restoreBtn, errorEl);
             return row;
         }
 
         dirtyChecks.push(
             () =>
+                typeSelect.value !== segment.Type ||
                 startInput.value !== formatTimeInput(segment.Start) ||
                 endInput.value !== formatTimeInput(segment.End),
         );
@@ -195,36 +208,57 @@ export function segmentEditor(opts: {
         saveBtn.addEventListener("click", () => withBusy(async () => {
             const range = readRange(startInput, endInput, errorEl);
             if (range === null) return;
-            const result = await api.updateEpisodeSegment(opts.itemId, segment.Id, { Start: range.start, End: range.end });
-            if (destroyed) return;
+            const result = await api.updateEpisodeSegment(
+                opts.itemId,
+                segment.Id,
+                { Type: typeSelect.value as SegmentType, Start: range.start, End: range.end },
+                signal,
+            );
             if (result.ok) {
-                const next = current.map((s) =>
-                    s.Id === segment.Id ? { ...s, Start: range.start, End: range.end } : s,
-                );
+                const nextType = typeSelect.value as SegmentType;
+                const savedSegment = result.data ?? {
+                    ...segment,
+                    Type: nextType,
+                    Start: range.start,
+                    End: range.end,
+                };
+                const next = nextType === segment.Type
+                    ? current.map((s) => s.Id === segment.Id ? savedSegment : s)
+                    : current.flatMap((s) => {
+                          if (s.Id === segment.Id) {
+                              return segment.Source === "User" ? [] : [{ ...s, Suppressed: true }];
+                          }
+                          return s.Id === savedSegment.Id ? [savedSegment] : [s];
+                      });
+                if (nextType !== segment.Type && !next.some((s) => s.Id === savedSegment.Id)) {
+                    next.push(savedSegment);
+                }
                 await reloadAfterMutation("Segment saved.", next, {
-                    type: segment.Type,
+                    type: nextType,
                     start: range.start,
                     end: range.end,
-                    excludeId: segment.Id,
+                    excludeId: savedSegment.Id,
                 });
             } else {
-                errorEl.textContent = result.error ?? "Failed to save segment";
+                errorEl.textContent = result.error;
             }
         }));
 
-        deleteBtn.addEventListener("click", async () => {
+        const deleteSegment = async () => {
             if (busy) return;
-            const confirmed = await confirmDialog({
-                title: "Delete segment",
-                body: segment.Source === "User"
-                    ? "This permanently deletes the segment."
-                    : "This hides the automatically detected segment. Re-analysis will not re-add it. Erasing timestamps restores automatic detection.",
-                confirmLabel: "Delete",
-            });
-            if (!confirmed || destroyed) return;
+            const confirmed = await abortable(
+                confirmDialog({
+                    title: "Delete segment",
+                    body: segment.Source === "User"
+                        ? "This permanently deletes the segment."
+                        : "This hides the automatically detected segment. Re-analysis will not re-add it.",
+                    confirmLabel: "Delete",
+                }),
+                signal,
+            );
+            if (!confirmed) return;
             await withBusy(async () => {
-                const result = await api.deleteEpisodeSegment(opts.itemId, segment.Id);
-                if (destroyed) return;
+                const result = await api.deleteEpisodeSegment(opts.itemId, segment.Id, signal);
                 if (result.ok) {
                     // Mirrors the server's delete rule (see confirm text above):
                     // user segments are removed, automatic ones are tombstoned.
@@ -233,12 +267,13 @@ export function segmentEditor(opts: {
                         : current.map((s) => (s.Id === segment.Id ? { ...s, Suppressed: true } : s));
                     await reloadAfterMutation("Segment deleted.", next);
                 } else {
-                    setStatus(result.error ?? "Failed to delete segment", "var(--is-error)");
+                    setStatus(result.error, "error");
                 }
             });
-        });
+        };
+        deleteBtn.addEventListener("click", () => void deleteSegment().catch(ignoreAbort));
 
-        row.append(startInput, endInput, badge, saveBtn, deleteBtn, errorEl);
+        row.append(typeSelect, startInput, endInput, badge, saveBtn, deleteBtn, errorEl);
         return row;
     }
 
@@ -263,8 +298,11 @@ export function segmentEditor(opts: {
             const range = readRange(startInput, endInput, errorEl);
             if (range === null) return;
             const type = select.value as SegmentType;
-            const result = await api.createEpisodeSegment(opts.itemId, { Type: type, Start: range.start, End: range.end });
-            if (destroyed) return;
+            const result = await api.createEpisodeSegment(
+                opts.itemId,
+                { Type: type, Start: range.start, End: range.end },
+                signal,
+            );
             if (result.ok) {
                 // reloadAfterMutation always re-renders, so the add row (and its
                 // inputs) is rebuilt empty either way.
@@ -277,7 +315,7 @@ export function segmentEditor(opts: {
                     excludeId: created?.Id,
                 });
             } else {
-                errorEl.textContent = result.error ?? "Failed to add segment";
+                errorEl.textContent = result.error;
             }
         }));
 
@@ -304,11 +342,7 @@ export function segmentEditor(opts: {
         // or the add row holds typed input; callers use this to avoid re-renders
         // that would discard unsaved edits.
         isDirty() {
-            return !destroyed && dirtyChecks.some((check) => check());
-        },
-        destroy() {
-            destroyed = true;
-            container.replaceChildren();
+            return !signal.aborted && dirtyChecks.some((check) => check());
         },
     };
 }

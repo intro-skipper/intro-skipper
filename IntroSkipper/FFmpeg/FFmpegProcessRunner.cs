@@ -1,36 +1,99 @@
 // SPDX-FileCopyrightText: 2026 rlauuzo
+// SPDX-FileCopyrightText: 2026 AbandonedCart
 // SPDX-License-Identifier: GPL-3.0-only
 
 using System.Diagnostics;
+using System.Text;
 using Microsoft.Extensions.Logging;
 
 namespace IntroSkipper.FFmpeg;
 
 /// <summary>
-/// Spawns an ffmpeg or ffprobe process, drains its output and kills the whole process tree
-/// on cancellation or timeout.
+/// Spawns an ffmpeg or ffprobe process, drains or streams its output and kills the whole process
+/// tree on cancellation or timeout.
 /// </summary>
 /// <param name="logger">Logger.</param>
 internal sealed partial class FFmpegProcessRunner(ILogger logger)
 {
+    /// <summary>
+    /// The sentence a log appends when a scan hit the timeout, naming the setting that raises it.
+    /// </summary>
+    internal const string ScanTimeoutHint = "Raise the FFmpeg scan timeout in the plugin settings if this repeats.";
+
     private readonly ILogger _logger = logger;
 
     /// <summary>
-    /// Runs a process to completion and returns one of its output streams.
+    /// Runs a process to completion and returns its standard output.
     /// </summary>
     /// <param name="processPath">Executable to start.</param>
     /// <param name="args">Arguments, one token each.</param>
-    /// <param name="stderr"><see langword="true"/> to return standard error; otherwise standard output is returned.</param>
     /// <param name="timeout">Milliseconds to wait for the process to exit before killing it.</param>
     /// <param name="cancellationToken">Cancels the wait and kills the process.</param>
-    /// <returns>The raw bytes of the selected stream.</returns>
+    /// <returns>The raw bytes of standard output.</returns>
     /// <exception cref="TimeoutException">The process did not exit within <paramref name="timeout"/> and was killed.</exception>
     /// <exception cref="OperationCanceledException"><paramref name="cancellationToken"/> was canceled; the process has been killed.</exception>
     public async Task<byte[]> RunAsync(
         string processPath,
         IReadOnlyList<string> args,
-        bool stderr = false,
         int timeout = 60 * 1000,
+        CancellationToken cancellationToken = default)
+    {
+        using var ms = new MemoryStream();
+        await RunStreamingAsync(processPath, args, (stdout, stderr, kill) => DrainBothAsync(stdout, stderr, kill, ms, null, long.MaxValue), timeout, cancellationToken).ConfigureAwait(false);
+        return ms.ToArray();
+    }
+
+    /// <summary>
+    /// Runs a process to completion and returns both output streams and the exit code. Each stream
+    /// is capped: the moment either crosses <paramref name="maximumBytesPerStream"/> the process is
+    /// killed and the capture says so, so neither a decode that writes more than expected nor a
+    /// process that only logs can fill memory, whatever <paramref name="timeout"/> allows.
+    /// </summary>
+    /// <param name="processPath">Executable to start.</param>
+    /// <param name="args">Arguments, one token each.</param>
+    /// <param name="maximumBytesPerStream">Bytes of each output stream kept before the process is killed.</param>
+    /// <param name="expectedStdoutBytes">Bytes of standard output the caller expects, to size the buffer once; clamped to <paramref name="maximumBytesPerStream"/>.</param>
+    /// <param name="timeout">Milliseconds to wait for the process to exit before killing it, or <see cref="Timeout.Infinite"/>.</param>
+    /// <param name="cancellationToken">Cancels the wait and kills the process.</param>
+    /// <returns>Both streams, the exit code and whether a stream was cut.</returns>
+    /// <exception cref="TimeoutException">The process did not exit within <paramref name="timeout"/> and was killed.</exception>
+    /// <exception cref="OperationCanceledException"><paramref name="cancellationToken"/> was canceled; the process has been killed.</exception>
+    public async Task<ProcessCapture> RunCapturedAsync(
+        string processPath,
+        IReadOnlyList<string> args,
+        long maximumBytesPerStream,
+        long expectedStdoutBytes,
+        int timeout,
+        CancellationToken cancellationToken = default)
+    {
+        using var stdout = new MemoryStream((int)Math.Clamp(expectedStdoutBytes, 0, Math.Min(maximumBytesPerStream, int.MaxValue)));
+        using var stderr = new MemoryStream();
+        var (truncated, exitCode) = await RunStreamingAsync(processPath, args, (stdoutStream, stderrStream, kill) => DrainBothAsync(stdoutStream, stderrStream, kill, stdout, stderr, maximumBytesPerStream), timeout, cancellationToken).ConfigureAwait(false);
+
+        // A decode is tens of megabytes: hand out the stream's own buffer instead of copying it.
+        // Disposing a MemoryStream releases nothing, so the buffer stays valid after the return.
+        return new ProcessCapture(stdout.GetBuffer().AsMemory(0, (int)stdout.Length), Encoding.UTF8.GetString(stderr.GetBuffer(), 0, (int)stderr.Length), exitCode, truncated);
+    }
+
+    /// <summary>
+    /// Runs a process to completion while the caller reads both of its output streams, for a run
+    /// whose output is too large to buffer. A nonzero exit is not an error here: the caller's result
+    /// stands. Logs the two lines CreditsRunner counts: the start and a timeout.
+    /// </summary>
+    /// <typeparam name="T">The result of reading the output.</typeparam>
+    /// <param name="processPath">Executable to start.</param>
+    /// <param name="args">Arguments, one token each.</param>
+    /// <param name="readOutput">Reads standard output and standard error to their ends, given the action that kills the process, so a process blocked on a full pipe cannot outlive it. A process killed for a timeout or cancellation ends its streams early, so what this then throws is dropped for the <see cref="TimeoutException"/> or <see cref="OperationCanceledException"/>.</param>
+    /// <param name="timeout">Milliseconds to wait for the process to exit before killing it, or <see cref="Timeout.Infinite"/>.</param>
+    /// <param name="cancellationToken">Cancels the wait and kills the process.</param>
+    /// <returns>What <paramref name="readOutput"/> returned, and the exit code.</returns>
+    /// <exception cref="TimeoutException">The process did not exit within <paramref name="timeout"/> and was killed.</exception>
+    /// <exception cref="OperationCanceledException"><paramref name="cancellationToken"/> was canceled; the process has been killed.</exception>
+    public async Task<(T Output, int ExitCode)> RunStreamingAsync<T>(
+        string processPath,
+        IReadOnlyList<string> args,
+        Func<Stream, Stream, Action, Task<T>> readOutput,
+        int timeout,
         CancellationToken cancellationToken = default)
     {
         cancellationToken.ThrowIfCancellationRequested();
@@ -69,11 +132,9 @@ internal sealed partial class FFmpegProcessRunner(ILogger logger)
                 LogFfmpegPriorityNotModified(_logger, e.Message);
             }
 
-            using var ms = new MemoryStream();
-            // Draining must not use the caller token: on cancellation or timeout the process is
-            // killed first, then its remaining output is drained so the pipes cannot deadlock.
-            var stdoutTask = DrainAsync(process.StandardOutput.BaseStream, stderr ? null : ms);
-            var stderrTask = DrainAsync(process.StandardError.BaseStream, stderr ? ms : null);
+            // Reading must not use the caller token: on cancellation or timeout the process is
+            // killed first, then its remaining output is read so the pipes cannot deadlock.
+            var reading = readOutput(process.StandardOutput.BaseStream, process.StandardError.BaseStream, () => KillProcessTree(process));
 
             using var timeoutCts = new CancellationTokenSource(timeout);
             using var waitCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, timeoutCts.Token);
@@ -94,7 +155,10 @@ internal sealed partial class FFmpegProcessRunner(ILogger logger)
             }
 
             await process.WaitForExitAsync(CancellationToken.None).ConfigureAwait(false);
-            await Task.WhenAll(stdoutTask, stderrTask).ConfigureAwait(false);
+
+            // A read that the kill above cut short may fault. Its fault is observed here but loses
+            // to the cancellation or timeout below.
+            await ((Task)reading).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
 
             cancellationToken.ThrowIfCancellationRequested();
             if (timedOut)
@@ -102,35 +166,63 @@ internal sealed partial class FFmpegProcessRunner(ILogger logger)
                 throw new TimeoutException($"ffmpeg process was killed after not exiting within {timeout}ms");
             }
 
-            // Observed only: callers parse whatever was written and cache the result, and a
-            // nonzero exit does not yet say whether that output was usable (a file without an
-            // audio stream fails a fingerprint run this way). The line makes those cases
-            // visible in the log before any caller starts treating an exit code as a failure.
+            var output = await reading.ConfigureAwait(false);
+
+            // Observed only for the callers that ignore the exit code: they parse whatever was
+            // written and cache the result, and a nonzero exit does not yet say whether that output
+            // was usable (a file without an audio stream fails a fingerprint run this way). Callers
+            // that take the capture read the exit code themselves.
             if (process.ExitCode != 0 && _logger.IsEnabled(LogLevel.Debug))
             {
                 _logger.LogDebug("ffmpeg exited with code {ExitCode}: {Arguments}", process.ExitCode, string.Join(" ", info.ArgumentList));
             }
 
-            return ms.ToArray();
+            return (output, process.ExitCode);
         }
         finally
         {
-            // Only reachable with a live process when draining or the exit wait itself faulted.
+            // Only reachable with a live process when reading or the exit wait itself faulted.
             KillProcessTree(process);
         }
     }
 
-    private static async Task DrainAsync(Stream stream, Stream? destination)
+    // Whether either stream crossed the limit.
+    private static async Task<bool> DrainBothAsync(Stream stdout, Stream stderr, Action kill, Stream stdoutSink, Stream? stderrSink, long maximumBytesPerStream)
     {
-        var buffer = new byte[4096];
+        var stdoutTask = DrainAsync(stdout, stdoutSink, maximumBytesPerStream, kill);
+        var stderrTask = DrainAsync(stderr, stderrSink, maximumBytesPerStream, kill);
+        await Task.WhenAll(stdoutTask, stderrTask).ConfigureAwait(false);
+        return await stdoutTask.ConfigureAwait(false) | await stderrTask.ConfigureAwait(false);
+    }
+
+    // Reads the stream to its end. Bytes go to the destination until the limit is crossed; then
+    // onLimit runs once and the rest is read and dropped so the process can still exit. A stream
+    // without a destination is dropped uncounted.
+    private static async Task<bool> DrainAsync(Stream stream, Stream? destination, long limit, Action onLimit)
+    {
+        var buffer = new byte[64 * 1024];
+        long total = 0;
+        var truncated = false;
         int bytesRead;
         while ((bytesRead = await stream.ReadAsync(buffer).ConfigureAwait(false)) > 0)
         {
-            if (destination is not null)
+            if (destination is null || truncated)
             {
-                await destination.WriteAsync(buffer.AsMemory(0, bytesRead)).ConfigureAwait(false);
+                continue;
             }
+
+            total += bytesRead;
+            if (total > limit)
+            {
+                truncated = true;
+                onLimit();
+                continue;
+            }
+
+            await destination.WriteAsync(buffer.AsMemory(0, bytesRead)).ConfigureAwait(false);
         }
+
+        return truncated;
     }
 
     private void KillProcessTree(Process process)

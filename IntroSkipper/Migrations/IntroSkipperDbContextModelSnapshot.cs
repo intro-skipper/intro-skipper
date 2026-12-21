@@ -29,6 +29,12 @@ namespace IntroSkipper.Migrations
                         .IsRequired()
                         .HasColumnType("TEXT");
 
+                    b.Property<long?>("FileVersion")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<string>("KeepHash")
+                        .HasColumnType("TEXT");
+
                     b.HasKey("ItemId", "Type");
 
                     b.ToTable("AnalyzedItems", (string)null);
@@ -39,12 +45,7 @@ namespace IntroSkipper.Migrations
                     b.Property<Guid>("ItemId")
                         .HasColumnType("TEXT");
 
-                    b.Property<Guid>("SeasonId")
-                        .HasColumnType("TEXT");
-
                     b.HasKey("ItemId");
-
-                    b.HasIndex("SeasonId");
 
                     b.ToTable("DisabledItems", (string)null);
                 });
@@ -77,6 +78,20 @@ namespace IntroSkipper.Migrations
                     b.HasKey("Id");
 
                     b.ToTable("ImportHistory", (string)null);
+                });
+
+            modelBuilder.Entity("IntroSkipper.Db.DbPluginMetadata", b =>
+                {
+                    b.Property<string>("Key")
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("Value")
+                        .IsRequired()
+                        .HasColumnType("TEXT");
+
+                    b.HasKey("Key");
+
+                    b.ToTable("PluginMetadata", (string)null);
                 });
 
             modelBuilder.Entity("IntroSkipper.Db.DbProjectionExternalOperation", b =>
@@ -129,6 +144,34 @@ namespace IntroSkipper.Migrations
                     b.HasIndex("NextAttemptAt");
 
                     b.ToTable("ProjectionQueue", (string)null);
+                });
+
+            modelBuilder.Entity("IntroSkipper.Db.DbSeasonAnalysisOverride", b =>
+                {
+                    b.Property<Guid>("SeasonId")
+                        .HasColumnType("TEXT");
+
+                    b.Property<int?>("AnalysisLengthLimit")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<int?>("AnalysisPercent")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<bool?>("PreviewFromCreditsEnd")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<bool>("PreviewFromCreditsEndRecommended")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<bool?>("SubtitlePreviewDetection")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<bool?>("SubtitleRecapDetection")
+                        .HasColumnType("INTEGER");
+
+                    b.HasKey("SeasonId");
+
+                    b.ToTable("SeasonAnalysisOverrides", (string)null);
                 });
 
             modelBuilder.Entity("IntroSkipper.Db.DbSeasonState", b =>

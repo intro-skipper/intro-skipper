@@ -12,12 +12,10 @@ namespace IntroSkipper.Data;
 /// </summary>
 internal sealed class SkipMeSnapshot
 {
-    private readonly Guid _itemId;
     private readonly Dictionary<AnalysisMode, (long Start, long End)[]> _ranges;
 
     internal SkipMeSnapshot(Guid itemId, double duration, IReadOnlyList<MediaSegmentDto> segments)
     {
-        _itemId = itemId;
         _ranges = segments
             .Where(segment => segment.ItemId == itemId && segment.StartTicks >= 0 && segment.EndTicks > segment.StartTicks
                 && double.IsFinite(duration) && TimeSpan.FromTicks(segment.EndTicks).TotalSeconds <= duration)
@@ -31,9 +29,9 @@ internal sealed class SkipMeSnapshot
 
     internal bool HasSegments(AnalysisMode mode) => _ranges.ContainsKey(mode);
 
-    internal IReadOnlyList<Segment> GetSegments(AnalysisMode mode)
+    internal IReadOnlyList<(long Start, long End)> GetSegments(AnalysisMode mode)
         => _ranges.TryGetValue(mode, out var ranges)
-            ? ranges.Select(range => new Segment(_itemId, new TimeRange(TimeSpan.FromTicks(range.Start).TotalSeconds, TimeSpan.FromTicks(range.End).TotalSeconds))).ToArray()
+            ? ranges
             : [];
 
     internal string GetHashInput(AnalysisMode mode)

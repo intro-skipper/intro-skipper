@@ -25,43 +25,28 @@ namespace IntroSkipper.Controllers;
 [ApiController]
 [Produces(MediaTypeNames.Application.Json)]
 public partial class SkipIntroController(
-    SegmentChange segmentChange,
-    IDetectionCacheDatabase cacheDatabase,
-    IIntroSkipperDatabase database) : ControllerBase
+    ISegmentEraser eraser,
+    IntroSkipperDatabase database) : ControllerBase
 {
-    private readonly SegmentChange _segmentChange = segmentChange;
-    private readonly IDetectionCacheDatabase _cacheDatabase = cacheDatabase;
-    private readonly IIntroSkipperDatabase _database = database;
+    private readonly ISegmentEraser _eraser = eraser;
+    private readonly IntroSkipperDatabase _database = database;
 
     /// <summary>
-    /// Erases all previously discovered timestamps of a mode: the stored segments
-    /// (tombstones included), the mode's analyzed-episode lists so the next scan
-    /// re-detects, and the affected items' Jellyfin mirrors.
+    /// Erases a mode's automatic segments and its analyzed-episode lists so the next scan
+    /// re-detects, and converges the affected items' Jellyfin mirrors. User segments are
+    /// kept.
     /// </summary>
     /// <param name="mode">Mode.</param>
     /// <param name="eraseCache">Erase cache.</param>
+    /// <param name="eraseTombstones">Also erase tombstones (deleted automatic segments), which otherwise keep refusing re-detections of the ranges the user deleted. User segments are kept either way. Defaults to true.</param>
     /// <param name="cancellationToken">Cancellation token.</param>
     /// <response code="204">Operation successful.</response>
     /// <returns>No content.</returns>
     [Authorize(Policy = Policies.RequiresElevation)]
     [HttpPost("Intros/EraseTimestamps")]
-    public async Task<ActionResult> ResetIntroTimestamps([FromQuery] AnalysisMode mode, [FromQuery] bool eraseCache = false, CancellationToken cancellationToken = default)
+    public async Task<ActionResult> ResetIntroTimestamps([FromQuery] AnalysisMode mode, [FromQuery] bool eraseCache = false, [FromQuery] bool eraseTombstones = true, CancellationToken cancellationToken = default)
     {
-        var itemIds = await _database.DeleteSegmentsByModeAsync(mode, cancellationToken).ConfigureAwait(false);
-
-        if (eraseCache && mode is AnalysisMode.Introduction or AnalysisMode.Credits)
-        {
-            // Best-effort cache cleanup (the facade logs and swallows database errors),
-            // not bound to request cancellation: the main database rows are already
-            // gone, so make one complete cleanup attempt.
-            await _cacheDatabase.DeleteByModeAsync(mode, CancellationToken.None).ConfigureAwait(false);
-        }
-
-        // The erase journaled every affected item's projection; converge exactly those
-        // items now for a snappy dashboard — unrelated pending work keeps its backoff.
-        // Anything this pass cannot finish stays journaled and the worker completes it.
-        await _segmentChange.ProjectItemsAsync(itemIds, cancellationToken).ConfigureAwait(false);
-
+        await _eraser.EraseModeAsync(mode, eraseCache, eraseTombstones, cancellationToken).ConfigureAwait(false);
         return NoContent();
     }
 
@@ -69,12 +54,12 @@ public partial class SkipIntroController(
     /// Rebuilds the database.
     /// </summary>
     /// <param name="forceCleanOnBackupFailure">
-    /// When <c>true</c>, the rebuild proceeds with an empty database if the existing one
-    /// cannot be read for backup — every stored timestamp is discarded. When <c>false</c>,
-    /// such a rebuild aborts with 409 so no data is lost without explicit consent.
+    /// When <c>true</c> and the existing database cannot be fully read for backup, the file is
+    /// recreated with only the tables read before the failure, so stored timestamps can be lost.
+    /// When <c>false</c>, such a rebuild aborts with 409 so no data is lost without explicit consent.
     /// </param>
     /// <response code="204">Database rebuilt.</response>
-    /// <response code="409">The existing database could not be read for backup; repeat with forceCleanOnBackupFailure=true to discard it and rebuild empty.</response>
+    /// <response code="409">The existing database could not be read for backup; repeat with forceCleanOnBackupFailure=true to discard what cannot be read and rebuild.</response>
     /// <returns>No content.</returns>
     [Authorize(Policy = Policies.RequiresElevation)]
     [HttpPost("Intros/RebuildDatabase")]
@@ -87,9 +72,26 @@ public partial class SkipIntroController(
         }
         catch (DatabaseRebuildBackupException)
         {
-            return Conflict(new { message = "The existing database could not be read for backup. Repeat the request with forceCleanOnBackupFailure=true to discard it and rebuild empty." });
+            return Conflict(new { message = "The existing database could not be read for backup. Repeat the request with forceCleanOnBackupFailure=true to discard what cannot be read and rebuild." });
         }
 
+        return NoContent();
+    }
+
+    /// <summary>
+    /// Requests a re-check of every analysis record that exists now. On the next pass over its
+    /// season, a record is judged by its configuration hash even while existing analysis is kept.
+    /// A record whose settings changed reruns, and the rest are kept again. The endpoint queues
+    /// no pass.
+    /// </summary>
+    /// <param name="cancellationToken">Cancellation token.</param>
+    /// <response code="204">The request is stored.</response>
+    /// <returns>No content.</returns>
+    [Authorize(Policy = Policies.RequiresElevation)]
+    [HttpPost("Intros/RecheckAnalysis")]
+    public async Task<ActionResult> RecheckAnalysis(CancellationToken cancellationToken = default)
+    {
+        await _database.RequestAnalysisRecheckAsync(cancellationToken).ConfigureAwait(false);
         return NoContent();
     }
 }

@@ -61,7 +61,7 @@ See the [integration guide](docs/skipme-integration.md) for precedence and updat
 
 ## System requirements
 
-* Jellyfin 12.0.0 (or newer)
+* Jellyfin 12.4.0 (or newer)
 * Jellyfin's [fork](https://github.com/jellyfin/jellyfin-ffmpeg) of `ffmpeg` must be installed, version `7.1.3-1` or newer
   * `jellyfin/jellyfin` 12.z container: preinstalled
   * `linuxserver/jellyfin` 12.z container: preinstalled
@@ -118,7 +118,7 @@ their respective owners.
 
 Companies that kindly allow us to use their stuff:
 
-| [DigitalOcean](https://www.digitalocean.com/?refcode=8471e96eb6dd)                                                                                                                                                                                                                           | [SignPath](https://signpath.org/)                                                                                  |
-|-|-
-| [![do_logo_vertical_blue svg](https://opensource.nyc3.cdn.digitaloceanspaces.com/attribution/assets/SVG/DO_Logo_horizontal_blue.svg)](https://www.digitalocean.com/) | [ ![Image](https://github.com/user-attachments/assets/2b5679e0-76a4-4ae7-bb37-a6a507a53466)](https://signpath.org/) |
-| Hosting of various services                                                                                                                                                                                                                                               | Free code signing provided by [SignPath.io](https://about.signpath.io/), certificate by [SignPath Foundation](https://signpath.org/).  
+| [SignPath](https://signpath.org/) | [Fyra Stack](https://fyrastack.com/) |
+|-|-|
+| [ ![Image](https://github.com/user-attachments/assets/2b5679e0-76a4-4ae7-bb37-a6a507a53466)](https://signpath.org/) | [![Fyra Stack](https://raw.githubusercontent.com/FyraLabs/branding/logos/badges/stack-badge-animated.webp)](https://fyrastack.com/) |
+| Free code signing provided by [SignPath.io](https://about.signpath.io/), certificate by [SignPath Foundation](https://signpath.org/).  | Infrastructure provided by [Fyra Stack](https://fyrastack.com/) from [Fyra Labs](https://fyralabs.com/). |
