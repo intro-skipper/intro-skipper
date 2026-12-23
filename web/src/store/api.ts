@@ -10,6 +10,7 @@ import type {
     AnalysisOverrides,
     UpdateAnalysisOverrides,
     ScanStatus,
+    IntroductionReport,
     PluginInfo,
     LibraryStorage,
     SystemStorageInfo,
@@ -190,6 +191,17 @@ export function restoreEpisodeSegment(
         `Episode/${encodeURIComponent(itemId)}/Segments/${encodeURIComponent(segmentId)}/Restore`,
         "POST",
         undefined,
+        signal,
+    );
+}
+
+/** Explains why an episode or movie has no introduction. Compares audio on the server, so it can take seconds. */
+export function getIntroductionReport(
+    itemId: string,
+    signal?: AbortSignal,
+): Promise<ApiResult<IntroductionReport>> {
+    return getJson<IntroductionReport>(
+        `Intros/AnalysisReport/${encodeURIComponent(itemId)}`,
         signal,
     );
 }

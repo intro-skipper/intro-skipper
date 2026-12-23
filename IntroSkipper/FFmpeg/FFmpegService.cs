@@ -1407,6 +1407,19 @@ internal sealed partial class FFmpegService : IFFmpegService
     }
 
     /// <inheritdoc/>
+    public async Task<uint[]?> ReadCachedFingerprintAsync(QueuedEpisode episode, AnalysisMode mode, CancellationToken cancellationToken = default)
+    {
+        // Without a row there is nothing to match a stream against, so the probe is saved.
+        if (!_cacheService.HasCachedFingerprint(episode, mode))
+        {
+            return null;
+        }
+
+        var configuration = Plugin.Instance?.Configuration ?? new PluginConfiguration();
+        return (await FindCachedFingerprintAsync(episode, mode, configuration, cancellationToken).ConfigureAwait(false)).Points;
+    }
+
+    /// <inheritdoc/>
     public async Task<uint[]> FingerprintAsync(QueuedEpisode episode, AnalysisMode mode, CancellationToken cancellationToken = default)
     {
         cancellationToken.ThrowIfCancellationRequested();
@@ -1414,35 +1427,9 @@ internal sealed partial class FFmpegService : IFFmpegService
         var cacheMode = QueuedEpisode.FingerprintCacheMode(mode);
         var (start, end) = episode.GetFingerprintRange(cacheMode);
         var configuration = Plugin.Instance?.Configuration ?? new PluginConfiguration();
-        var preferredLanguage = ConfigHasher.NormalizeAudioLanguage(configuration.PreferredAudioLanguage);
-        var streamSelection = await GetAudioStreamSelectionAsync(
-            episode,
-            preferredLanguage,
-            configuration.PreferAudioStreamWithMostChannels,
-            cancellationToken).ConfigureAwait(false);
-        var cacheVariant = streamSelection?.CacheVariant;
-
-        // Rows written before stream selection existed came from FFmpeg's default stream, so
-        // they are only reusable when that is still the effective stream.
-        string? LegacyConfigHash(AnalysisMode rowMode) => streamSelection?.SelectsDefaultStream == true
-            ? ConfigHasher.LegacyChromaprintCacheWithoutLanguage(configuration, rowMode)
-            : null;
-
-        // Resolve the stream before reading the cache so a language preference can reuse a fingerprint
-        // generated with the same effective stream under the default selection.
-        if (_cacheService.TryRead(episode.EpisodeId, cacheMode, CacheEntryType.Chromaprint, start, end, configuration, out uint[] cachedFingerprint, cacheVariant, LegacyConfigHash(cacheMode)))
+        var (cachedFingerprint, streamIndexToMap, cacheVariant) = await FindCachedFingerprintAsync(episode, mode, configuration, cancellationToken).ConfigureAwait(false);
+        if (cachedFingerprint is not null)
         {
-            cancellationToken.ThrowIfCancellationRequested();
-            return cachedFingerprint;
-        }
-
-        // A row under the mode's own key was written before the row was shared. Copy it under
-        // the shared key so the next read is one lookup; the old row stays until its item is deleted.
-        if (cacheMode != mode
-            && _cacheService.TryRead(episode.EpisodeId, mode, CacheEntryType.Chromaprint, start, end, configuration, out cachedFingerprint, cacheVariant, LegacyConfigHash(mode)))
-        {
-            cancellationToken.ThrowIfCancellationRequested();
-            _cacheService.Write(episode.EpisodeId, cacheMode, CacheEntryType.Chromaprint, start, end, configuration, cachedFingerprint, cacheVariant);
             return cachedFingerprint;
         }
 
@@ -1455,7 +1442,7 @@ internal sealed partial class FFmpegService : IFFmpegService
             "-to", (end - start).ToString(CultureInfo.InvariantCulture),
         };
 
-        if (streamSelection?.StreamIndex is int streamIndex)
+        if (streamIndexToMap is int streamIndex)
         {
             args.Add("-map");
             args.Add($"0:{streamIndex}?");
@@ -1493,6 +1480,52 @@ internal sealed partial class FFmpegService : IFFmpegService
         _cacheService.Write(episode.EpisodeId, cacheMode, CacheEntryType.Chromaprint, start, end, configuration, results, cacheVariant);
 
         return results;
+    }
+
+    // Resolves the effective audio stream and looks its fingerprint up. Points is null on a miss;
+    // the stream and cache variant are what a fresh fingerprint must be taken and stored with.
+    private async Task<(uint[]? Points, int? StreamIndex, string? CacheVariant)> FindCachedFingerprintAsync(
+        QueuedEpisode episode,
+        AnalysisMode mode,
+        PluginConfiguration configuration,
+        CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        var cacheMode = QueuedEpisode.FingerprintCacheMode(mode);
+        var (start, end) = episode.GetFingerprintRange(cacheMode);
+        var preferredLanguage = ConfigHasher.NormalizeAudioLanguage(configuration.PreferredAudioLanguage);
+        var streamSelection = await GetAudioStreamSelectionAsync(
+            episode,
+            preferredLanguage,
+            configuration.PreferAudioStreamWithMostChannels,
+            cancellationToken).ConfigureAwait(false);
+        var cacheVariant = streamSelection?.CacheVariant;
+
+        // Rows written before stream selection existed came from FFmpeg's default stream, so
+        // they are only reusable when that is still the effective stream.
+        string? LegacyConfigHash(AnalysisMode rowMode) => streamSelection?.SelectsDefaultStream == true
+            ? ConfigHasher.LegacyChromaprintCacheWithoutLanguage(configuration, rowMode)
+            : null;
+
+        // Resolve the stream before reading the cache so a language preference can reuse a fingerprint
+        // generated with the same effective stream under the default selection.
+        if (_cacheService.TryRead(episode.EpisodeId, cacheMode, CacheEntryType.Chromaprint, start, end, configuration, out uint[] cachedFingerprint, cacheVariant, LegacyConfigHash(cacheMode)))
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            return (cachedFingerprint, streamSelection?.StreamIndex, cacheVariant);
+        }
+
+        // A row under the mode's own key was written before the row was shared. Copy it under
+        // the shared key so the next read is one lookup; the old row stays until its item is deleted.
+        if (cacheMode != mode
+            && _cacheService.TryRead(episode.EpisodeId, mode, CacheEntryType.Chromaprint, start, end, configuration, out cachedFingerprint, cacheVariant, LegacyConfigHash(mode)))
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            _cacheService.Write(episode.EpisodeId, cacheMode, CacheEntryType.Chromaprint, start, end, configuration, cachedFingerprint, cacheVariant);
+            return (cachedFingerprint, streamSelection?.StreamIndex, cacheVariant);
+        }
+
+        return (null, streamSelection?.StreamIndex, cacheVariant);
     }
 
     // The most-channels policy is ffmpeg's own pick: the default-disposition stream, then most channels, then lowest index.

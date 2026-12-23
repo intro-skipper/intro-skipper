@@ -3,6 +3,7 @@ import { formatTime, pluralize } from "../utils.ts";
 import { childScope, ignoreAbort } from "../lifecycle.ts";
 import * as api from "../store/api.ts";
 import { getImageUrl } from "../store/jellyfin-client.ts";
+import { introductionReport } from "./introduction-report.ts";
 import { MODE_OPTIONS, segmentEditor, sortSegments, sourceBadgeText } from "./segment-editor.ts";
 import type { StatusState } from "./async-feedback.ts";
 import type { EpisodeItem, SegmentDto, ApiResult } from "../types.ts";
@@ -160,8 +161,15 @@ export function episodeList(signal: AbortSignal): {
         info: HTMLElement,
         segments: SegmentDto[],
     ): void {
-        let pillsRow = buildSegmentPills(segments);
-        info.append(pillsRow);
+        // One button and panel per card. Rebuilding the pills moves the button into the new row.
+        const report = introductionReport(ep, () => editorsScope.signal);
+        const pillsFor = (current: SegmentDto[]): HTMLElement => {
+            const row = buildSegmentPills(current, report.button);
+            if (!row.contains(report.button)) report.close();
+            return row;
+        };
+        let pillsRow = pillsFor(segments);
+        info.append(pillsRow, report.panel);
 
         const editorId = "ts-segment-editor-" + ++editorCounter;
         const editBtn = el("button", { className: "ts-edit-btn", type: "button" }, "Edit");
@@ -177,7 +185,7 @@ export function episodeList(signal: AbortSignal): {
                     itemId: ep.Id,
                     initialSegments: segments,
                     onChanged: (next) => {
-                        const fresh = buildSegmentPills(next);
+                        const fresh = pillsFor(next);
                         pillsRow.replaceWith(fresh);
                         pillsRow = fresh;
                     },
@@ -232,20 +240,20 @@ export function episodeList(signal: AbortSignal): {
         header.append(el("label", { className: "ts-episode-toggle" }, toggle));
     }
 
-    function buildSegmentPills(segments: SegmentDto[]): HTMLElement {
+    function buildSegmentPills(segments: SegmentDto[], whyButton: HTMLElement): HTMLElement {
         const row = el("div", { className: "ts-episode-timestamps" });
         const active = sortSegments(segments.filter((s) => !s.Suppressed));
         for (const mode of MODE_OPTIONS) {
             const ofMode = active.filter((s) => s.Type === mode.value);
             if (ofMode.length === 0) {
-                row.append(
-                    el(
-                        "span",
-                        { className: "ts-timestamp-missing" },
-                        el("span", { className: "ts-pill-mode" }, mode.label),
-                        "–",
-                    ),
+                const missing = el(
+                    "span",
+                    { className: "ts-timestamp-missing" },
+                    el("span", { className: "ts-pill-mode" }, mode.label),
+                    "–",
                 );
+                if (mode.value === "Introduction") missing.append(whyButton);
+                row.append(missing);
                 continue;
             }
 

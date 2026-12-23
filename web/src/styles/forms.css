@@ -484,6 +484,26 @@
 
     .ts-retry-link { text-decoration-color: currentColor; }
 
+    /* The answer to "Why?", under the segment cells of its episode. */
+    .ts-report {
+        display: flex;
+        flex-direction: column;
+        align-items: flex-start;
+        gap: var(--is-space-2xs);
+        font-size: var(--is-step--1);
+        overflow-wrap: anywhere;
+
+        &[hidden] { display: none; }
+
+        > textarea { inline-size: 100%; }
+    }
+
+    .ts-report-lines {
+        margin: 0;
+        padding-inline-start: 1.2em;
+        list-style: disc;
+    }
+
     /* Inline editor: fixed rem columns line rows up like a table; rows wrap when narrow. */
     :is(.ts-segment-editor, .ts-segment-rows) {
         display: flex;

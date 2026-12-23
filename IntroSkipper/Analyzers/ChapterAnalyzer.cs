@@ -230,6 +230,27 @@ internal sealed partial class ChapterAnalyzer(
     }
 
     /// <summary>
+    /// Runs chapter matching like <see cref="FindChapterCandidates"/> and also reports the
+    /// chapters whose name matched but which a duration limit or a matching neighbour refused.
+    /// Writes nothing.
+    /// </summary>
+    /// <param name="episode">Episode, with its chapters read.</param>
+    /// <param name="mode">Analysis mode.</param>
+    /// <returns>Whether the mode has a usable pattern or a SponsorBlock label matched, the matches, and the near misses.</returns>
+    internal (bool Enabled, IReadOnlyList<Segment> Matches, IReadOnlyList<ChapterNearMiss> NearMisses) ExplainChapters(QueuedEpisode episode, AnalysisMode mode)
+    {
+        var expression = GetExpression(mode);
+        if (string.IsNullOrWhiteSpace(expression) && !_config.EnableSponsorBlockChapterDetection)
+        {
+            return (false, [], []);
+        }
+
+        List<ChapterNearMiss> nearMisses = [];
+        var matches = FindMatchingChapters(episode, episode.Chapters, expression, mode, _config.EnableSponsorBlockChapterDetection, nearMisses);
+        return (!string.IsNullOrWhiteSpace(expression) || matches.Count > 0 || nearMisses.Count > 0, matches, nearMisses);
+    }
+
+    /// <summary>
     /// Finds where the first chapter matching the mode starts at or after a time, by the mode's
     /// pattern and duration limits but without the single-match rules of
     /// <see cref="FindMatchingChapters"/>. The credits pass reads it for the preview chapter
@@ -308,13 +329,15 @@ internal sealed partial class ChapterAnalyzer(
     /// <param name="expression">A valid regular expression, or empty to match SponsorBlock labels only.</param>
     /// <param name="mode">Analysis mode.</param>
     /// <param name="enableSponsorBlockChapterDetection">Whether known SponsorBlock chapter labels should be matched in addition to the regular expression.</param>
+    /// <param name="nearMisses">Receives each chapter whose name matches but which another rule refused, or <see langword="null"/> to skip that extra name check.</param>
     /// <returns>All matching skippable time ranges; empty when no chapter matched.</returns>
     internal IReadOnlyList<Segment> FindMatchingChapters(
         QueuedEpisode episode,
         IReadOnlyList<ChapterInfo> chapters,
         string expression,
         AnalysisMode mode,
-        bool enableSponsorBlockChapterDetection = true)
+        bool enableSponsorBlockChapterDetection = true,
+        ICollection<ChapterNearMiss>? nearMisses = null)
     {
         var matches = new List<Segment>();
         var count = chapters.Count;
@@ -345,6 +368,16 @@ internal sealed partial class ChapterAnalyzer(
             if (currentRange.Duration < minDuration || currentRange.Duration > maxDuration)
             {
                 LogIgnoringInvalidDuration(episode.Path, chapter.Name, currentRange.Start, currentRange.End);
+                if (nearMisses is not null && ChapterMatches(chapter.Name, expression, mode, enableSponsorBlockChapterDetection))
+                {
+                    var tooShort = currentRange.Duration < minDuration;
+                    nearMisses.Add(new ChapterNearMiss(
+                        chapter.Name,
+                        currentRange,
+                        tooShort ? ReportReason.ChapterTooShort : ReportReason.ChapterTooLong,
+                        tooShort ? minDuration : maxDuration));
+                }
+
                 continue;
             }
 
@@ -376,6 +409,7 @@ internal sealed partial class ChapterAnalyzer(
                     if (overlap)
                     {
                         LogIgnoringAdjacentMatch(episode.Path, chapter.Name, currentRange.Start, currentRange.End);
+                        nearMisses?.Add(new ChapterNearMiss(chapter.Name, currentRange, ReportReason.ChapterNextToMatch, null));
                         continue;
                     }
                 }

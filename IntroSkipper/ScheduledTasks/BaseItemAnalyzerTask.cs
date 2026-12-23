@@ -231,16 +231,7 @@ public partial class BaseItemAnalyzerTask(
 
         var recheckRequest = await _database.GetAnalysisRecheckRequestAsync(cancellationToken).ConfigureAwait(false);
         var overrides = await _database.GetAnalysisOverridesAsync(season.Key, cancellationToken).ConfigureAwait(false);
-        var previewChoice = overrides.PreviewFromCreditsEnd ?? Config.LegacyPreviewFromCreditsEnd(season.Episodes);
-        foreach (var episode in season.Episodes)
-        {
-            episode.AnalysisPercentOverride = overrides.AnalysisPercent;
-            episode.AnalysisLengthLimitOverride = overrides.AnalysisLengthLimit;
-            episode.PreviewFromCreditsEndOverride = previewChoice;
-            episode.SubtitleRecapDetectionOverride = overrides.SubtitleRecapDetection;
-            episode.SubtitlePreviewDetectionOverride = overrides.SubtitlePreviewDetection;
-            episode.RecheckRequest = recheckRequest;
-        }
+        ApplySeasonInputs(season.Episodes, overrides, recheckRequest, Config);
 
         var episodes = await VerifyQueueAsync(season.Episodes, modes, ffmpegValid, cancellationToken).ConfigureAwait(false);
         if (season.Episodes.Count > 0 && !ShouldCreateCreditsDerivedPreview(season.Episodes[0], Config))
@@ -690,9 +681,7 @@ public partial class BaseItemAnalyzerTask(
                 candidate.Path = path;
                 candidate.FileVersion = SeasonResolver.FileVersion(item);
                 candidate.Duration = SeasonResolver.Duration(item);
-                candidate.IntroFingerprintEnd = Math.Min(
-                    candidate.Duration >= 5 * 60 ? candidate.Duration * ((candidate.AnalysisPercentOverride ?? config.AnalysisPercent) / 100.0) : candidate.Duration,
-                    60 * (candidate.AnalysisLengthLimitOverride ?? config.AnalysisLengthLimit));
+                SetIntroductionWindow(candidate, config);
                 if (config.ActiveSubtitlePattern(candidate, AnalysisMode.Recap) is not null
                     || config.ActiveSubtitlePattern(candidate, AnalysisMode.Preview) is not null)
                 {
@@ -1045,9 +1034,42 @@ public partial class BaseItemAnalyzerTask(
         => episode.PreviewFromCreditsEndOverride
             ?? (episode.Category == QueuedMediaCategory.AnimeEpisode && config.AnimePreviewFromCreditsEnd);
 
+    /// <summary>
+    /// Puts a season's stored overrides and the current re-check request on its episodes, which
+    /// the fingerprint window and the analysis hash read them from.
+    /// </summary>
+    /// <param name="episodes">The season's episodes.</param>
+    /// <param name="overrides">The season's stored overrides.</param>
+    /// <param name="recheckRequest">The current re-check request.</param>
+    /// <param name="config">Plugin configuration.</param>
+    internal static void ApplySeasonInputs(IReadOnlyList<QueuedEpisode> episodes, AnalysisOverrides overrides, string recheckRequest, PluginConfiguration config)
+    {
+        var previewChoice = overrides.PreviewFromCreditsEnd ?? config.LegacyPreviewFromCreditsEnd(episodes);
+        foreach (var episode in episodes)
+        {
+            episode.AnalysisPercentOverride = overrides.AnalysisPercent;
+            episode.AnalysisLengthLimitOverride = overrides.AnalysisLengthLimit;
+            episode.PreviewFromCreditsEndOverride = previewChoice;
+            episode.SubtitleRecapDetectionOverride = overrides.SubtitleRecapDetection;
+            episode.SubtitlePreviewDetectionOverride = overrides.SubtitlePreviewDetection;
+            episode.RecheckRequest = recheckRequest;
+        }
+    }
+
+    /// <summary>
+    /// Sets the Introduction and Recap fingerprint window from the episode's runtime and season
+    /// overrides. The window is part of the fingerprint cache key, so every reader must set it here.
+    /// </summary>
+    /// <param name="episode">The episode, with its duration and overrides set.</param>
+    /// <param name="config">Plugin configuration.</param>
+    internal static void SetIntroductionWindow(QueuedEpisode episode, PluginConfiguration config)
+        => episode.IntroFingerprintEnd = Math.Min(
+            episode.Duration >= 5 * 60 ? episode.Duration * ((episode.AnalysisPercentOverride ?? config.AnalysisPercent) / 100.0) : episode.Duration,
+            60 * (episode.AnalysisLengthLimitOverride ?? config.AnalysisLengthLimit));
+
     // The verifier, the writer and the derived-preview Credits hash all read a season's hash
     // inputs through this, so they hash the same values. Every episode of a season carries them.
-    private static SeasonHashInputs HashInputs(QueuedEpisode episode, PluginConfiguration config)
+    internal static SeasonHashInputs HashInputs(QueuedEpisode episode, PluginConfiguration config)
         => new(
             RecheckRequest: episode.RecheckRequest,
             AnalysisPercentOverride: episode.AnalysisPercentOverride,
