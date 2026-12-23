@@ -1,36 +1,9 @@
 import type { SupportBundleEntry, SupportBundleSection, Tab } from "../types.ts";
 import * as api from "../store/api.ts";
+import { copyText } from "../components/clipboard.ts";
 import { el } from "../components/dom.ts";
 import { bindStatusMessage } from "../components/async-feedback.ts";
 import { ignoreAbort } from "../lifecycle.ts";
-
-// Copies text to the clipboard. Dashboards served over plain HTTP have no
-// navigator.clipboard, so fall back to selecting an offscreen textarea.
-async function copyText(text: string): Promise<boolean> {
-    try {
-        if (navigator.clipboard) {
-            await navigator.clipboard.writeText(text);
-            return true;
-        }
-    } catch {
-        /* fall through to the textarea fallback */
-    }
-
-    const scratch = el("textarea", { readonly: "", "aria-hidden": "true" });
-    scratch.value = text;
-    scratch.style.position = "fixed";
-    scratch.style.opacity = "0";
-    document.body.append(scratch);
-    scratch.select();
-    let copied = false;
-    try {
-        copied = document.execCommand("copy");
-    } catch {
-        copied = false;
-    }
-    scratch.remove();
-    return copied;
-}
 
 function renderEntries(entries: SupportBundleEntry[]): HTMLElement {
     const grid = el("dl", { className: "support-grid" });

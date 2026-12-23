@@ -99,6 +99,29 @@ export type ClearExcludedTimestampsResponse = {
     RemovedCacheEntries: number;
 };
 
+// Why an item has no introduction. Reason is one of the server's ReportReason names;
+// report-text.ts words them. Times are seconds.
+export type ReportFinding = {
+    Reason: string;
+    Start?: number | null;
+    End?: number | null;
+    Limit?: number | null;
+    ChapterName?: string | null;
+    OtherEpisodeNumber?: number | null;
+    ComparedPairs?: number | null;
+};
+
+export type IntroductionReport = {
+    ItemId: string;
+    // Jellyfin leaves null properties out of its JSON.
+    SeasonNumber?: number | null;
+    EpisodeNumber?: number | null;
+    Record: "None" | "Current" | "OtherSettings";
+    ComparedEpisodes: number;
+    OtherEpisodes: number;
+    Findings: ReportFinding[];
+};
+
 // Support bundle returned by IntroSkipper/SupportBundle/Json. A section holds
 // either Entries (facts) or Text (a preformatted block); collapsed sections are
 // noise that stays folded until expanded.

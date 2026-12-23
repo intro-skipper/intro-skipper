@@ -44,6 +44,16 @@ public interface IFFmpegService
     Task<uint[]> FingerprintAsync(QueuedEpisode episode, AnalysisMode mode, CancellationToken cancellationToken = default);
 
     /// <summary>
+    /// Reads the fingerprint <see cref="FingerprintAsync"/> would reuse, without ever extracting
+    /// one. Resolving the effective audio stream can cost one ffprobe per episode object.
+    /// </summary>
+    /// <param name="episode">Queued episode, with its fingerprint window set.</param>
+    /// <param name="mode">Portion of media file the fingerprint covers.</param>
+    /// <param name="cancellationToken">Token used to cancel the ffprobe process.</param>
+    /// <returns>The cached points, or <see langword="null"/> when the cache holds none for the current window and audio stream.</returns>
+    Task<uint[]?> ReadCachedFingerprintAsync(QueuedEpisode episode, AnalysisMode mode, CancellationToken cancellationToken = default);
+
+    /// <summary>
     /// Detect ranges of silence in the provided episode.
     /// </summary>
     /// <param name="episode">Queued episode.</param>

@@ -546,7 +546,7 @@ public sealed partial class SeasonResolver(ILogger<SeasonResolver> logger, ILibr
         return item is (Movie or Season) && !PluginDisabledFor(item) ? item : null;
     }
 
-    private bool PluginDisabledFor(BaseItem item)
+    internal bool PluginDisabledFor(BaseItem item)
         => PluginDisabledIn(_libraryManager.GetLibraryOptions(item));
 
     // Jellyfin's season view rule (Series.FilterEpisodesBySeason): Season 0 shows every

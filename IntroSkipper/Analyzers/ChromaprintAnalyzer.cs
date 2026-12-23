@@ -746,6 +746,38 @@ internal sealed partial class ChromaprintAnalyzer(
     }
 
     /// <summary>
+    /// Compares one pair for Introduction as the season comparison does, and measures the longest
+    /// shared run even when it is shorter than the minimum, which the season comparison discards.
+    /// </summary>
+    /// <param name="lhsId">The id of the episode earlier in analysis order.</param>
+    /// <param name="lhsPoints">The fingerprint points of the earlier episode.</param>
+    /// <param name="rhsId">The id of the later episode, whose region the maximum duration applies to.</param>
+    /// <param name="rhsPoints">The fingerprint points of the later episode.</param>
+    /// <returns>The shared region in both episodes, and its verdict against the duration limits. The regions are invalid when nothing is shared.</returns>
+    internal (Segment Lhs, Segment Rhs, SharedAudioVerdict Verdict) ExplainIntroductionPair(Guid lhsId, uint[] lhsPoints, Guid rhsId, uint[] rhsPoints)
+    {
+        _analysisMode = AnalysisMode.Introduction;
+        var (lhs, rhs) = CompareEpisodes(lhsId, lhsPoints, rhsId, rhsPoints);
+        if (rhs.Valid)
+        {
+            return (lhs, rhs, rhs.Duration > _config.MaximumIntroDuration ? SharedAudioVerdict.TooLong : SharedAudioVerdict.Accepted);
+        }
+
+        var longestLhs = new TimeRange();
+        var longestRhs = new TimeRange();
+        foreach (var shift in FindShifts(lhsId, lhsPoints, rhsId, rhsPoints))
+        {
+            var (lhsRun, rhsRun, _) = FindLongestRun(lhsPoints, rhsPoints, shift);
+            if (lhsRun.Duration > longestLhs.Duration)
+            {
+                (longestLhs, longestRhs) = (lhsRun, rhsRun);
+            }
+        }
+
+        return (new Segment(lhsId, longestLhs), new Segment(rhsId, longestRhs), SharedAudioVerdict.TooShort);
+    }
+
+    /// <summary>
     /// Returns the minimum shared-region duration for the given analysis mode.
     /// </summary>
     /// <param name="mode">Analysis mode.</param>
@@ -962,6 +994,24 @@ internal sealed partial class ChromaprintAnalyzer(
         var lhsRanges = new List<TimeRange>();
         var rhsRanges = new List<TimeRange>();
 
+        // Use all discovered shifts to compare the episodes.
+        foreach (var shift in FindShifts(lhsId, lhsPoints, rhsId, rhsPoints))
+        {
+            var (lhsIndexContiguous, rhsIndexContiguous) = FindContiguous(lhsPoints, rhsPoints, shift);
+            if (lhsIndexContiguous.End > 0 && rhsIndexContiguous.End > 0)
+            {
+                lhsRanges.Add(lhsIndexContiguous);
+                rhsRanges.Add(rhsIndexContiguous);
+            }
+        }
+
+        return (lhsRanges, rhsRanges);
+    }
+
+    // The alignments worth comparing: every shift at which some point of one episode has a
+    // matching point in the other.
+    private HashSet<int> FindShifts(Guid lhsId, uint[] lhsPoints, Guid rhsId, uint[] rhsPoints)
+    {
         // Generate inverted indexes for the left and right episodes.
         var lhsIndex = CreateInvertedIndex(lhsId, lhsPoints);
         var rhsIndex = CreateInvertedIndex(rhsId, rhsPoints);
@@ -980,18 +1030,7 @@ internal sealed partial class ChromaprintAnalyzer(
             }
         }
 
-        // Use all discovered shifts to compare the episodes.
-        foreach (var shift in indexShifts)
-        {
-            var (lhsIndexContiguous, rhsIndexContiguous) = FindContiguous(lhsPoints, rhsPoints, shift);
-            if (lhsIndexContiguous.End > 0 && rhsIndexContiguous.End > 0)
-            {
-                lhsRanges.Add(lhsIndexContiguous);
-                rhsRanges.Add(rhsIndexContiguous);
-            }
-        }
-
-        return (lhsRanges, rhsRanges);
+        return indexShifts;
     }
 
     /// <summary>
@@ -1009,6 +1048,18 @@ internal sealed partial class ChromaprintAnalyzer(
     /// <param name="shiftAmount">Amount to shift one fingerprint by.</param>
     /// <returns>The shared range in each fingerprint, or two empty ranges when none is long enough.</returns>
     private (TimeRange Lhs, TimeRange Rhs) FindContiguous(
+        uint[] lhs,
+        uint[] rhs,
+        int shiftAmount)
+    {
+        var longest = FindLongestRun(lhs, rhs, shiftAmount);
+        return longest.Samples * ChromaprintConstants.SampleDuration < GetMinimumRegionDuration(_analysisMode, _config)
+            ? (new TimeRange(), new TimeRange())
+            : (longest.Lhs, longest.Rhs);
+    }
+
+    // FindContiguous without the minimum duration.
+    private (TimeRange Lhs, TimeRange Rhs, int Samples) FindLongestRun(
         uint[] lhs,
         uint[] rhs,
         int shiftAmount)
@@ -1075,14 +1126,15 @@ internal sealed partial class ChromaprintAnalyzer(
             }
         }
 
-        if (bestStart < 0 || (bestEnd - bestStart) * ChromaprintConstants.SampleDuration < GetMinimumRegionDuration(_analysisMode, _config))
+        if (bestStart < 0)
         {
-            return (new TimeRange(), new TimeRange());
+            return (new TimeRange(), new TimeRange(), 0);
         }
 
         return (
             new TimeRange(bestStart * ChromaprintConstants.SampleDuration, bestEnd * ChromaprintConstants.SampleDuration),
-            new TimeRange((bestStart + positionShift) * ChromaprintConstants.SampleDuration, (bestEnd + positionShift) * ChromaprintConstants.SampleDuration));
+            new TimeRange((bestStart + positionShift) * ChromaprintConstants.SampleDuration, (bestEnd + positionShift) * ChromaprintConstants.SampleDuration),
+            bestEnd - bestStart);
     }
 
     private IReadOnlyList<double> HardBoundaries(Guid episodeId)

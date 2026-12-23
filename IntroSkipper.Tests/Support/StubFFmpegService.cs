@@ -43,6 +43,9 @@ internal class StubFFmpegService : IFFmpegService
 
     public Func<QueuedEpisode, AnalysisMode, uint[]>? Fingerprints { get; init; }
 
+    /// <summary>Gets the cache-only fingerprint read; a hook that returns <see langword="null"/> stands for a cache miss.</summary>
+    public Func<QueuedEpisode, uint[]?>? CachedFingerprints { get; init; }
+
     public Func<QueuedEpisode, TimeRange, int, int, AnalysisMode, BlackFrame[]>? RangeBlackFrames { get; init; }
 
     public Func<QueuedEpisode, int, KeyframePage[]>? KeyframeScan { get; init; }
@@ -87,6 +90,12 @@ internal class StubFFmpegService : IFFmpegService
         Interlocked.Increment(ref _fingerprintCalls);
         cancellationToken.ThrowIfCancellationRequested();
         return Task.FromResult(Hook(Fingerprints)(episode, mode));
+    }
+
+    public virtual Task<uint[]?> ReadCachedFingerprintAsync(QueuedEpisode episode, AnalysisMode mode, CancellationToken cancellationToken = default)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        return Task.FromResult(Hook(CachedFingerprints)(episode));
     }
 
     public virtual Task<TimeRange[]> DetectSilenceAsync(QueuedEpisode episode, TimeRange range, AnalysisMode mode, PluginConfiguration config, CancellationToken cancellationToken = default)

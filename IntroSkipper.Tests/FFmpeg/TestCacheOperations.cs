@@ -196,6 +196,27 @@ public sealed class TestCacheOperations
         Assert.Equal(fingerprint, result);
     }
 
+    // The path does not exist, so a miss that tried to extract would throw.
+    [Theory]
+    [InlineData(600, true)]
+    [InlineData(500, false)]
+    public async Task ReadCachedFingerprint_ServesOnlyTheCurrentWindow(double cachedEnd, bool expectHit)
+    {
+        var episode = new QueuedEpisode
+        {
+            EpisodeId = Guid.NewGuid(),
+            Path = "/does/not/exist.mkv",
+            IntroFingerprintEnd = 600,
+        };
+        uint[] fingerprint = [111u, 222u, 333u];
+        using var scope = new CachingPluginScope();
+        scope.SeedRow(episode.EpisodeId, AnalysisMode.Introduction, CacheEntryType.Chromaprint, DetectionCacheService.CompressBrotli(fingerprint), 0, cachedEnd);
+
+        var result = await scope.CreateFFmpegService().ReadCachedFingerprintAsync(episode, AnalysisMode.Introduction);
+
+        Assert.Equal(expectHit ? fingerprint : null, result);
+    }
+
     [Fact]
     public async Task CachedFingerprint_RecapReadsIntroductionRow()
     {

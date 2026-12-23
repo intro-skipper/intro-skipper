@@ -66,6 +66,8 @@ namespace IntroSkipper
             serviceCollection.AddSingleton<BaseItemAnalyzerTask>();
             serviceCollection.AddSingleton<DetectionCacheService>();
             serviceCollection.AddSingleton<IFFmpegService, FFmpegService>();
+            // Explains a missing introduction on request; stateless.
+            serviceCollection.AddSingleton<IntroductionReporter>();
             // Shared plugin-to-Jellyfin segment conversion plus the direct writer into
             // Jellyfin's MediaSegments table; the provider stays registered so
             // Jellyfin-initiated runs converge to the same data.

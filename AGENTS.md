@@ -15,7 +15,7 @@ intro-skipper: a Jellyfin plugin (C#, `net10.0`, Jellyfin 12 packages) that dete
   - `Providers/` SegmentDtoFactory, SegmentProvider (pull path)
   - `Controllers/` plural segments API, editor contract, dashboard endpoints
   - `Data/` TickConversions, DTOs
-  - `Services/` AnalysisScheduler (the analysis queue: one worker runs every pass; feeders enqueue and get a completion handle), Entrypoint (library watcher)
+  - `Services/` AnalysisScheduler (the analysis queue: one worker runs every pass; feeders enqueue and get a completion handle), Entrypoint (library watcher), IntroductionReporter (explains a missing introduction from saved data)
   - `Configuration/`, `Helper/`, `Filters/`
 - `IntroSkipper.Tests/` xUnit tests, in folders that mirror the plugin project's (`Db/`, `Helper/`, `Analyzers/Credits/`, ...); shared test seams in `IntroSkipper.Tests/Support/`
 - `web/` frontend (pnpm)
