@@ -99,8 +99,10 @@ internal static class InstallLayout
 
     // Mirrors StartupHelpers.CreateApplicationPaths in Jellyfin: the per-user folders a portable build
     // uses. Unix keeps the config in its own folder unless the data directory already has one.
-    private static bool UsesDefaultDirectories(string data, string config)
+    internal static bool UsesDefaultDirectories(string data, string config)
     {
+        data = Path.TrimEndingDirectorySeparator(data);
+        config = Path.TrimEndingDirectorySeparator(config);
         var defaultData = Path.Join(
             Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData, Environment.SpecialFolderOption.DoNotVerify),
             "jellyfin");

@@ -1,6 +1,8 @@
 // SPDX-FileCopyrightText: 2026 Kilian von Pflugk
 // SPDX-License-Identifier: GPL-3.0-only
 
+using System;
+using System.IO;
 using IntroSkipper.Helper;
 using Xunit;
 
@@ -31,5 +33,18 @@ public sealed class TestInstallLayout
     public void GuessesInstall(string data, string config, string system, bool isContainer, bool hasWebUiPorts, string? distribution, bool usesDefaults, string expected)
     {
         Assert.Equal(expected, InstallLayout.Guess(data, config, system, isContainer, hasWebUiPorts, distribution, usesDefaults));
+    }
+
+    [Fact]
+    public void RecognisesDefaultDirectoriesWithTrailingSeparator()
+    {
+        var data = Path.Join(
+            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData, Environment.SpecialFolderOption.DoNotVerify),
+            "jellyfin");
+        var config = Path.Join(data, "config");
+
+        Assert.True(InstallLayout.UsesDefaultDirectories(data, config));
+        Assert.True(InstallLayout.UsesDefaultDirectories(data + Path.DirectorySeparatorChar, config + Path.DirectorySeparatorChar));
+        Assert.False(InstallLayout.UsesDefaultDirectories(data + "2", config));
     }
 }
