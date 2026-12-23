@@ -13,6 +13,7 @@ using IntroSkipper.Data;
 using IntroSkipper.Db;
 using IntroSkipper.FFmpeg;
 using IntroSkipper.Helper;
+using IntroSkipper.Integrations;
 using IntroSkipper.Manager;
 using MediaBrowser.Controller.Entities;
 using MediaBrowser.Model.Entities;
@@ -33,13 +34,15 @@ namespace IntroSkipper.ScheduledTasks;
 /// <param name="cacheService">Detection cache service.</param>
 /// <param name="cacheDatabase">Detection cache database facade, for the per-item delete when a file was replaced.</param>
 /// <param name="database">Segment database facade.</param>
+/// <param name="skipMe">Optional opt-in authoritative segment reader.</param>
 public partial class BaseItemAnalyzerTask(
     ILoggerFactory loggerFactory,
     SeasonResolver seasonResolver,
     IFFmpegService ffmpegService,
     DetectionCacheService cacheService,
     DetectionCacheDatabase cacheDatabase,
-    IntroSkipperDatabase database)
+    IntroSkipperDatabase database,
+    SkipMeIntegration? skipMe = null)
 {
     private static readonly AnalysisMode[] AllModes = Enum.GetValues<AnalysisMode>();
 
@@ -50,6 +53,7 @@ public partial class BaseItemAnalyzerTask(
     private readonly DetectionCacheService _cacheService = cacheService;
     private readonly DetectionCacheDatabase _cacheDatabase = cacheDatabase;
     private readonly IntroSkipperDatabase _database = database;
+    private readonly SkipMeIntegration? _skipMe = skipMe;
 
     /// <summary>
     /// Gets the live plugin configuration. Jellyfin replaces the configuration object on save, so
@@ -355,7 +359,11 @@ public partial class BaseItemAnalyzerTask(
             : AnalyzerAction.Default;
         var creditsHashes = episodes.ToDictionary(
             episode => episode.EpisodeId,
-            episode => ConfigHasher.Analysis(Config, AnalysisMode.Credits, creditsAction, ffmpegValid, HashInputs(episode, Config), chapterSource: episode.ChaptersSource));
+            episode => ConfigHasher.WithSkipMe(
+                ConfigHasher.Analysis(Config, AnalysisMode.Credits, creditsAction, ffmpegValid, HashInputs(episode, Config), chapterSource: episode.ChaptersSource),
+                AnalysisMode.Credits,
+                creditsAction,
+                episode.SkipMe));
         var completedSettledModes = new List<AnalysisMode>(settledResetModes.Count);
 
         try
@@ -530,6 +538,7 @@ public partial class BaseItemAnalyzerTask(
             }
 
             LogEmbeddedChaptersUnreadable(_logger, episode.Name, episode.EpisodeId);
+            episode.ChaptersUnavailable = true;
             unreadable.Add(episode.EpisodeId);
             return false;
         }
@@ -597,10 +606,10 @@ public partial class BaseItemAnalyzerTask(
             LogChapterSourceChecked(_logger, first.SeriesName, first.SeasonNumber, kept, reopened);
         }
 
-        var analyzerRuns = modes.Any(mode =>
+        var analyzerModes = modes.Where(mode =>
             (!seasonStates.TryGetValue(mode, out var state) || state.Action != AnalyzerAction.None)
-            && IsModeOpen(episodes, mode));
-        if (!analyzerRuns)
+            && IsModeOpen([.. episodes.Where(episode => episode.SkipMe?.HasSegments(mode) != true)], mode)).ToArray();
+        if (analyzerModes.Length == 0)
         {
             return episodes;
         }
@@ -608,13 +617,19 @@ public partial class BaseItemAnalyzerTask(
         foreach (var episode in episodes)
         {
             cancellationToken.ThrowIfCancellationRequested();
+            if (!analyzerModes.Any(mode => episode.SkipMe?.HasSegments(mode) != true))
+            {
+                continue;
+            }
+
             if (episode.ChaptersSource is null && !unreadable.Contains(episode.EpisodeId))
             {
                 await ReadAsync(episode).ConfigureAwait(false);
             }
         }
 
-        return unreadable.Count == 0 ? episodes : [.. episodes.Where(episode => !unreadable.Contains(episode.EpisodeId))];
+        return unreadable.Count == 0 ? episodes : [.. episodes.Where(episode => !unreadable.Contains(episode.EpisodeId)
+            || modes.Any(mode => episode.SkipMe?.HasSegments(mode) == true))];
     }
 
     // Start and name are all the analyzers read from a chapter.
@@ -700,8 +715,9 @@ public partial class BaseItemAnalyzerTask(
                     candidate.SubtitleFileVersion = SubtitleSidecarFiles.FileVersion(candidate, SubtitleLanguageSelection.Parse(config.SubtitleLanguages), sidecarFolders);
                 }
 
-                verified.Add(candidate);
+                candidate.SkipMe = _skipMe is null ? null : await _skipMe.ReadAsync(item, candidate.Duration, cancellationToken).ConfigureAwait(false);
                 verifier.Classify(candidate);
+                verified.Add(candidate);
             }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
             {
@@ -772,6 +788,7 @@ public partial class BaseItemAnalyzerTask(
         IReadOnlyDictionary<Guid, string>? creditsConfigHashes = null,
         bool useLocalConsensus = false)
     {
+        items = [.. items.Where(item => !item.ChaptersUnavailable || item.SkipMe?.HasSegments(mode) == true)];
         // NoSegments is a negative-cache result for the current configuration; only an episode
         // reset to NotAnalyzed (new episode, configuration or Chromaprint-availability change,
         // settled-season reanalysis) reopens the season, and then NeedsAnalysis() gives the
@@ -809,12 +826,16 @@ public partial class BaseItemAnalyzerTask(
 
         foreach (var item in items)
         {
-            item.AnalysisConfigHash = configHash;
+            item.AnalysisConfigHash = ConfigHasher.WithSkipMe(configHash, mode, action, item.SkipMe);
         }
+
+        var authoritativeItems = items.Where(item => item.SkipMe?.HasSegments(mode) == true).ToArray();
+        await new SkipMeAnalyzer(_database).AnalyzeMediaFiles(authoritativeItems, mode, cancellationToken).ConfigureAwait(false);
+        var localItems = items.Where(item => item.SkipMe?.HasSegments(mode) != true).ToArray();
 
         // Episodes where only what subtitle detection reads changed rerun the subtitle analyzer
         // alone; the ones it hands back join the full chain below.
-        var subtitleOnlyItems = items
+        var subtitleOnlyItems = localItems
             .Where(item => item.GetAnalyzed(mode) == EpisodeState.NotAnalyzed && item.NeedsSubtitleOnlyReanalysis(mode))
             .ToArray();
         if (subtitleOnlyItems.Length > 0)
@@ -822,7 +843,7 @@ public partial class BaseItemAnalyzerTask(
             await RunSubtitleOnlyAnalysisAsync(subtitleOnlyItems, mode, action, cancellationToken).ConfigureAwait(false);
         }
 
-        var conventionalItems = items
+        var conventionalItems = localItems
             .Where(item => !item.NeedsSubtitleOnlyReanalysis(mode))
             .ToArray();
 
@@ -927,13 +948,16 @@ public partial class BaseItemAnalyzerTask(
             }
         }
 
-        await _database.MarkItemsAnalyzedAsync(
-            mode,
-            (conventionalRuns ? opened.Concat(settledWithoutSegments) : opened)
-                .Where(item => item.GetAnalyzed(mode) != EpisodeState.AnalysisFailed)
-                .Select(item => (item.EpisodeId, config.RecordedFileVersion(item, mode))),
-            hashes,
-            cancellationToken).ConfigureAwait(false);
+        var completed = opened.Concat(settledWithoutSegments.Where(item => conventionalRuns || item.SkipMe?.HasSegments(mode) == true))
+            .Where(item => item.GetAnalyzed(mode) != EpisodeState.AnalysisFailed);
+        foreach (var group in completed.GroupBy(item => ConfigHasher.WithSkipMe(hashes, mode, action, item.SkipMe)))
+        {
+            await _database.MarkItemsAnalyzedAsync(
+                mode,
+                group.Select(item => (item.EpisodeId, config.RecordedFileVersion(item, mode))),
+                group.Key,
+                cancellationToken).ConfigureAwait(false);
+        }
     }
 
     /// <summary>

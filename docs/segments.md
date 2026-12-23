@@ -19,15 +19,23 @@ The plugin's own database, `introskipper-v2.db`, is the source of truth for segm
 
 ### Automatic writes
 
-`ReplaceAutoSegmentsAsync` is the only analysis write path. It has a single-source form and, for the credits pass, a per-source form over the same core. `AutoSegmentAdmissionPolicy` gates what automation may write, so automation never contradicts recorded human intent:
+Automatic analysis writes share the replacement core behind `ReplaceAutoSegmentsAsync`. It has a single-source form and, for the credits pass, a per-source form over the same core. `AutoSegmentAdmissionPolicy` gates what automation may write, so automation never contradicts recorded human intent:
 
 - An automatic segment is dropped when it re-detects a tombstone of the same item and mode: it shares at least one tick with the tombstone and reaches no more than `AutoSegmentAdmissionPolicy.TombstoneToleranceTicks` (3 s) past either of its ends. Re-detections rarely repeat the deleted ticks. Chromaprint boundaries move with the season's comparison pool, and snapping moves a boundary to a nearby chapter, silence or keyframe. On five real seasons, adding or removing one episode moved a stored boundary by at most 2 s. A candidate that reaches further past either end is new evidence, such as a correction of a segment the user deleted for being too short, and is admitted. To let automation try a deleted range again, restore the tombstone in the editor, or erase the mode or season with tombstones purged (the default). To fix a range by hand, edit the row instead of deleting it, which makes the row the user's.
 - An automatic segment is dropped when it strictly overlaps an active user row of the same item and mode. Touching boundaries do not block; one shared tick does.
-- Automatic credits are dropped when they overlap an active introduction.
+- Local automatic credits are dropped when they overlap an active introduction.
+  Authoritative SkipMe credits bypass this quality heuristic, but not user-row or
+  tombstone admission.
 
 These rules hold at admission only. User writes are admitted unconditionally, and restore and undo do not re-validate, so overlapping rows are legal stored state. The stored state's only invariants are the exact-range unique index and the range check.
 
-A mode serves one automatic result. For Recap and Preview, rows rank by source: Chapter, Subtitle, other automatic sources (Chromaprint, black frame, keyframe visuals, combined credits, legacy imports), then credits-derived previews. Credits-derived rows exist only for Preview. In the other modes every source ranks the same. A row ranks by its source only while its hash is empty or the writer's: a row an earlier configuration produced is stale and ranks below every writer, so a pass re-running under new settings is never blocked by the result the old settings left. A credits-derived write carries the credits hash, so it compares sources alone. User rows and tombstones are outside the ranking and keep the admission rules above.
+A mode serves one automatic result. For Recap and Preview, rows rank by source: Chapter, Subtitle, other automatic sources (Chromaprint, black frame, keyframe visuals, combined credits, legacy imports), then credits-derived previews. Credits-derived rows exist only for Preview. In the other modes every local source ranks the same. A row ranks by its source only while its hash is empty or the writer's: a row an earlier configuration produced is stale and ranks below every writer, so a pass re-running under new settings is never blocked by the result the old settings left. A credits-derived write carries the credits hash, so it compares sources alone. User rows and tombstones are outside the ranking and keep the admission rules above.
+
+The opt-in [SkipMe integration](skipme-integration.md) ranks above local automatic
+sources in every mode. Its tick-native write uses the same replacement transaction,
+admission gate, stable IDs, and projection journal as the seconds-based analyzer
+entry points, without a floating-point round-trip. `SegmentSource.SkipMe` is 9;
+existing source IDs are unchanged.
 
 - While an active row of a higher rank stands, a lower-ranked write changes nothing and returns 0. A chapter preview therefore survives subtitle matching, and a credits derive cannot add a preview beside a chapter or subtitle result.
 - An admitted write replaces rows of its own rank and retires lower-ranked and stale rows. A row whose range the write repeats keeps its id and takes the writer's source and hash.

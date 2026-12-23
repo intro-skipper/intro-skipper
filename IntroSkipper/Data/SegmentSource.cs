@@ -55,5 +55,10 @@ public enum SegmentSource
     /// <summary>
     /// Detected from a matching text subtitle cue.
     /// </summary>
-    Subtitle = 8
+    Subtitle = 8,
+
+    /// <summary>
+    /// Supplied by the optional SkipMe integration, without local boundary adjustments.
+    /// </summary>
+    SkipMe = 9
 }

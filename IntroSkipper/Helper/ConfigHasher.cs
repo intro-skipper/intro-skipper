@@ -291,6 +291,24 @@ internal static class ConfigHasher
             && string.Equals(storedHash[SubtitleHashPrefix.Length..separatorIndex], conventionalHash, StringComparison.Ordinal);
     }
 
+    internal static string WithSkipMe(string analysisHash, AnalysisMode mode, AnalyzerAction action, SkipMeSnapshot? snapshot)
+        => action != AnalyzerAction.None && snapshot?.HasSegments(mode) == true
+            ? $"skipme-v1:{ComputeHash(snapshot.GetHashInput(mode))}:{analysisHash}"
+            : analysisHash;
+
+    internal static RecordHashes WithSkipMe(RecordHashes hashes, AnalysisMode mode, AnalyzerAction action, SkipMeSnapshot? snapshot)
+        => new(WithSkipMe(hashes.ConfigHash, mode, action, snapshot), WithSkipMe(hashes.KeepHash, mode, action, snapshot));
+
+    internal static bool SameSkipMeInput(string storedHash, string currentHash)
+    {
+        static string Input(string hash)
+            => hash.StartsWith("skipme-v1:", StringComparison.Ordinal)
+                ? hash[..hash.IndexOf(':', "skipme-v1:".Length)]
+                : string.Empty;
+
+        return string.Equals(Input(storedHash), Input(currentHash), StringComparison.Ordinal);
+    }
+
     /// <summary>
     /// Computes a hash for FFmpeg detection cache rows.
     /// </summary>
