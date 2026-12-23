@@ -14,6 +14,7 @@ using IntroSkipper.ScheduledTasks;
 using IntroSkipper.Services;
 using MediaBrowser.Common;
 using MediaBrowser.Common.Api;
+using MediaBrowser.Common.Configuration;
 using MediaBrowser.Model.Tasks;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Http;
@@ -32,6 +33,7 @@ namespace IntroSkipper.Controllers;
 public partial class TroubleshootingController : ControllerBase
 {
     private readonly IApplicationHost _applicationHost;
+    private readonly IApplicationPaths _applicationPaths;
     private readonly ILogger<TroubleshootingController> _logger;
     private readonly IFFmpegService _ffmpegService;
     private readonly ITaskManager _taskManager;
@@ -41,18 +43,21 @@ public partial class TroubleshootingController : ControllerBase
     /// Initializes a new instance of the <see cref="TroubleshootingController"/> class.
     /// </summary>
     /// <param name="applicationHost">Application host.</param>
+    /// <param name="applicationPaths">Application paths, used to guess how the server was installed.</param>
     /// <param name="logger">Logger.</param>
     /// <param name="ffmpegService">FFmpeg service.</param>
     /// <param name="taskManager">Scheduled task manager, used to report the detection task's last run and progress.</param>
     /// <param name="queue">Analysis queue, used to report what is running and pending.</param>
     public TroubleshootingController(
         IApplicationHost applicationHost,
+        IApplicationPaths applicationPaths,
         ILogger<TroubleshootingController> logger,
         IFFmpegService ffmpegService,
         ITaskManager taskManager,
         AnalysisScheduler queue)
     {
         _applicationHost = applicationHost;
+        _applicationPaths = applicationPaths;
         _logger = logger;
         _ffmpegService = ffmpegService;
         _taskManager = taskManager;
@@ -135,7 +140,7 @@ public partial class TroubleshootingController : ControllerBase
                 [
                     new("Jellyfin version", _applicationHost.ApplicationVersionString),
                     new("Plugin version", GetPluginVersion()),
-                    new("Runs on", DescribeOperatingSystem()),
+                    new("Runs on", InstallLayout.DescribeCurrent(_applicationPaths)),
                     new("Runtime", FormattableString.Invariant($"{RuntimeInformation.FrameworkDescription}, {RuntimeInformation.RuntimeIdentifier}, {Environment.ProcessorCount} CPUs")),
                     new("FFmpeg", ffmpeg.Status),
                     new("FFmpeg path", string.IsNullOrEmpty(plugin.FFmpegPath) ? "unknown" : plugin.FFmpegPath),
@@ -234,37 +239,6 @@ public partial class TroubleshootingController : ControllerBase
         }
 
         return parts.Count == 0 ? "empty" : string.Join(", ", parts);
-    }
-
-    // Names the host operating system, telling the common Docker images apart on Linux.
-    private static string DescribeOperatingSystem()
-    {
-        if (OperatingSystem.IsWindows())
-        {
-            return "Windows";
-        }
-
-        if (OperatingSystem.IsMacOS())
-        {
-            return "macOS";
-        }
-
-        if (!OperatingSystem.IsLinux())
-        {
-            return "Unknown";
-        }
-
-        if (!System.IO.File.Exists("/.dockerenv") && !System.IO.File.Exists("/run/.containerenv"))
-        {
-            return RuntimeInformation.OSDescription;
-        }
-
-        if (Environment.GetEnvironmentVariable("ATTACHED_DEVICES_PERMS") != null)
-        {
-            return "LinuxServer.io image (Docker)";
-        }
-
-        return Environment.GetEnvironmentVariable("WEBUI_PORTS") != null ? "hotio image (Docker)" : "Linux (Docker)";
     }
 
     private static string FormatDuration(TimeSpan duration) => duration switch
