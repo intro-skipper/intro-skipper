@@ -74,27 +74,29 @@ internal static class InstallLayout
         {
             return string.Equals(data, @"C:\ProgramData\Jellyfin\Server", StringComparison.OrdinalIgnoreCase)
                 && string.Equals(config, @"C:\ProgramData\Jellyfin\Server\config", StringComparison.OrdinalIgnoreCase)
-                    ? "Windows installer"
-                    : WithDirectories(system);
+                    ? InContainer("Windows installer")
+                    : WithDirectories();
         }
 
         return (data, config) switch
         {
             // Rebuilds such as nyanmisaka/jellyfin keep the official directories and variables.
-            ("/config", "/config/config") => "Docker, official image or a rebuild of it",
-            ("/config/data", "/config") => "Docker, linuxserver.io image",
+            ("/config", "/config/config") when isContainer => "Docker, official image or a rebuild of it",
+            ("/config/data", "/config") when isContainer => "Docker, linuxserver.io image",
 
             // binhex and clion007 share their directories but not their base image.
-            ("/config/data", "/config/config") when distribution == "Arch" => "Docker, binhex image",
-            ("/config/data", "/config/config") when distribution == "Alpine" => "Docker, clion007 image",
+            ("/config/data", "/config/config") when isContainer && distribution == "Arch" => "Docker, binhex image",
+            ("/config/data", "/config/config") when isContainer && distribution == "Alpine" => "Docker, clion007 image",
 
             // Packages for other distributions use the same directories.
-            ("/var/lib/jellyfin", "/etc/jellyfin") => (distribution == "Debian" ? "Debian/Ubuntu package" : "Linux package")
-                + (isContainer ? " in a container" : string.Empty),
-            _ => WithDirectories(isContainer ? "Container" : system),
+            ("/var/lib/jellyfin", "/etc/jellyfin") => InContainer(distribution == "Debian" ? "Debian/Ubuntu package" : "Linux package"),
+            _ => WithDirectories(),
         };
 
-        string WithDirectories(string name) => name + (usesDefaults ? " with default directories" : " with custom directories");
+        string InContainer(string name) => isContainer ? name + " in a container" : name;
+
+        string WithDirectories()
+            => (isContainer ? "Container" : system) + (usesDefaults ? " with default directories" : " with custom directories");
     }
 
     // Mirrors StartupHelpers.CreateApplicationPaths in Jellyfin: the per-user folders a portable build
@@ -109,7 +111,9 @@ internal static class InstallLayout
         var defaultUnixConfig = Path.Join(
             Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData, Environment.SpecialFolderOption.DoNotVerify),
             "jellyfin");
-        return data == defaultData
-            && (config == Path.Join(defaultData, "config") || (!OperatingSystem.IsWindows() && config == defaultUnixConfig));
+        var comparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+        return string.Equals(data, defaultData, comparison)
+            && (string.Equals(config, Path.Join(defaultData, "config"), comparison)
+                || (!OperatingSystem.IsWindows() && config == defaultUnixConfig));
     }
 }

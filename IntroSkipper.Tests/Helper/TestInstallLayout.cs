@@ -30,13 +30,19 @@ public sealed class TestInstallLayout
     [InlineData(@"C:\Users\a\AppData\Local\jellyfin", @"C:\Users\a\AppData\Local\jellyfin\config", "Windows", false, false, null, true, "Windows with default directories")]
     [InlineData("/Users/a/Library/Application Support/jellyfin", "/Users/a/Library/Application Support/jellyfin/config", "macOS", false, false, null, false, "macOS")]
     [InlineData("/var/db/jellyfin", "/var/db/jellyfin/config", "FreeBSD", false, false, null, false, "FreeBSD with custom directories")]
+    [InlineData("/config", "/config/config", "Linux", false, false, "Debian", false, "Linux with custom directories")]
+    [InlineData("/config/data", "/config", "Linux", false, false, null, false, "Linux with custom directories")]
+    [InlineData("/config/data", "/config/config", "Linux", false, false, "Arch", false, "Linux with custom directories")]
+    [InlineData("/config/data", "/config/config", "Linux", false, false, "Alpine", false, "Linux with custom directories")]
+    [InlineData(@"D:\jf", @"D:\jf\config", "Windows", true, false, null, false, "Container with custom directories")]
+    [InlineData(@"C:\ProgramData\Jellyfin\Server", @"C:\ProgramData\Jellyfin\Server\config", "Windows", true, false, null, false, "Windows installer in a container")]
     public void GuessesInstall(string data, string config, string system, bool isContainer, bool hasWebUiPorts, string? distribution, bool usesDefaults, string expected)
     {
         Assert.Equal(expected, InstallLayout.Guess(data, config, system, isContainer, hasWebUiPorts, distribution, usesDefaults));
     }
 
     [Fact]
-    public void RecognisesDefaultDirectoriesWithTrailingSeparator()
+    public void RecognisesDefaultDirectories()
     {
         var data = Path.Join(
             Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData, Environment.SpecialFolderOption.DoNotVerify),
@@ -46,5 +52,6 @@ public sealed class TestInstallLayout
         Assert.True(InstallLayout.UsesDefaultDirectories(data, config));
         Assert.True(InstallLayout.UsesDefaultDirectories(data + Path.DirectorySeparatorChar, config + Path.DirectorySeparatorChar));
         Assert.False(InstallLayout.UsesDefaultDirectories(data + "2", config));
+        Assert.Equal(OperatingSystem.IsWindows(), InstallLayout.UsesDefaultDirectories(data.ToUpperInvariant(), config));
     }
 }
