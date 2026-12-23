@@ -24,6 +24,42 @@ namespace IntroSkipper.Tests;
 
 public class TestFFmpegService
 {
+    [Fact]
+    public void ParseKeyFrames_UsesIntegerPtsAndRoundsUpToTheNextTick()
+    {
+        var filter = new FilterInstance("showinfo@token");
+        const string Log = "[showinfo@token @ 0x1] config in time_base: 1/96000, frame_rate: 25/1\n"
+            + "[showinfo@token @ 0x1] n: 0 pts: 8900888 pts_time:92.717583 fmt:yuv420p\n";
+        var frames = FFmpegOutputParser.ParseKeyFrames(Log, filter, 4, 0);
+        Assert.Equal([96.7175834], frames);
+    }
+
+    [Fact]
+    public void ParseKeyFrames_ReconstructsTimestampForCoarseTimeBase()
+    {
+        var filter = new FilterInstance("showinfo@token");
+        const string Log = "[showinfo@token @ 0x1] config in time_base: 1001/24000, frame_rate: 24000/1001\n"
+            + "[showinfo@token @ 0x1] n: 0 pts: 0 pts_time:0 fmt:yuv420p\n";
+        Assert.Equal([600.0160834], FFmpegOutputParser.ParseKeyFrames(Log, filter, 600, 0));
+    }
+
+    [Fact]
+    public void ParseKeyFrames_ReconstructsTimestampWithOffGridFormatStartTime()
+    {
+        var filter = new FilterInstance("showinfo@token");
+        const string Log = "[showinfo@token @ 0x1] config in time_base: 1/1000, frame_rate: 25/1\n"
+            + "[showinfo@token @ 0x1] n: 0 pts: 0 pts_time:0 fmt:yuv420p\n";
+        Assert.Equal([2.0005], FFmpegOutputParser.ParseKeyFrames(Log, filter, 2, 500));
+    }
+
+    [Fact]
+    public void ParseKeyFrames_WithoutTimeBaseThrowsInsteadOfReturningAnEmptyScan()
+    {
+        var filter = new FilterInstance("showinfo@token");
+        const string Log = "[showinfo@token @ 0x1] n: 0 pts: 8900888 pts_time:92.717583 fmt:yuv420p\n";
+        Assert.Throws<InvalidDataException>(() => FFmpegOutputParser.ParseKeyFrames(Log, filter, 0, 0));
+    }
+
     [Theory]
     [InlineData(0, Timeout.Infinite)]
     [InlineData(-5, Timeout.Infinite)]
@@ -486,6 +522,100 @@ public class TestFFmpegService
         finally
         {
             File.Delete(path);
+        }
+    }
+
+    /// <summary>
+    /// A seek position between stream timestamps must not be added back to FFmpeg's already
+    /// rebased and quantized keyframe times.
+    /// </summary>
+    [FactSkipFFmpegTests]
+    public async Task DetectKeyFramesAsync_KeepsSourceTimestampsForNonzeroSeek()
+    {
+        var keyframes = await FfmpegTestHelpers.CreateFFmpegService().DetectKeyFramesAsync(
+            FfmpegTestHelpers.QueueFile("video/seek-sample.mp4"),
+            new(4.234567, 6.5),
+            AnalysisMode.Introduction,
+            new PluginConfiguration());
+
+        // The fixture's keyframes are at whole seconds; reconstructing from a rebased PTS used to
+        // report the first one as 5.000009. The start also exceeds this window's duration, so the
+        // output cutoff must use the absolute media timestamp (6.5), not the elapsed duration.
+        Assert.Equal([5, 6], keyframes);
+    }
+
+    /// <summary>
+    /// The container begins half a video tick before its first video frame. Restoring only the
+    /// whole-second seek would place that frame half a millisecond early.
+    /// </summary>
+    [FactSkipFFmpegTests]
+    public async Task DetectKeyFramesAsync_ReconstructsAnOffGridContainerStartTime()
+    {
+        var path = DatabaseTestHelpers.CreateTempDbPath(Guid.NewGuid().ToString("N") + "-off-grid.mov");
+        try
+        {
+            await new FFmpegProcessRunner(NullLogger.Instance).RunAsync("ffmpeg",
+            [
+                "-hide_banner", "-loglevel", "error",
+                "-f", "lavfi", "-i", "testsrc2=size=64x48:rate=25:duration=3",
+                "-f", "lavfi", "-i", "sine=sample_rate=48000:duration=3",
+                "-filter_complex", "[0:v]settb=1/1000,setpts=PTS+1[v];[1:a]asetpts=PTS+24[a]",
+                "-map", "[v]", "-map", "[a]", "-c:v", "libx264", "-g", "25", "-bf", "0",
+                "-enc_time_base:v", "1/1000", "-fps_mode:v", "passthrough", "-video_track_timescale", "1000",
+                "-movie_timescale", "2000", "-c:a", "pcm_s16le", "-copyts", "-avoid_negative_ts", "disabled",
+                "-use_editlist", "1", "-y", path,
+            ]);
+
+            var keyframes = await CreateFFmpegService().DetectKeyFramesAsync(
+                new QueuedEpisode { EpisodeId = Guid.NewGuid(), Path = path },
+                new(2, 3.1), AnalysisMode.Introduction, new PluginConfiguration());
+
+            Assert.Equal([2.0005], keyframes);
+        }
+        finally
+        {
+            File.Delete(path);
+        }
+    }
+
+    [FactSkipFFmpegTests]
+    public async Task DetectKeyFramesAsync_CorrectsTransportStreamDiscontinuities()
+    {
+        var first = DatabaseTestHelpers.CreateTempDbPath(Guid.NewGuid().ToString("N") + ".ts");
+        var second = first + ".second.ts";
+        var joined = first + ".joined.ts";
+        try
+        {
+            var runner = new FFmpegProcessRunner(NullLogger.Instance);
+            foreach (var (path, offset) in new[] { (first, "0"), (second, "30") })
+            {
+                await runner.RunAsync("ffmpeg",
+                [
+                    "-y", "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=64x48:rate=2:duration=3",
+                    "-c:v", "mpeg2video", "-g", "2", "-bf", "0", "-muxdelay", "0",
+                    "-mpegts_copyts", "1", "-output_ts_offset", offset, path,
+                ]);
+            }
+
+            using (var output = File.Create(joined))
+            {
+                foreach (var path in new[] { first, second })
+                {
+                    using var input = File.OpenRead(path);
+                    await input.CopyToAsync(output);
+                }
+            }
+
+            var frames = await CreateFFmpegService().DetectKeyFramesAsync(
+                new QueuedEpisode { EpisodeId = Guid.NewGuid(), Path = joined },
+                new(1.234567, 5.5), AnalysisMode.Introduction, new PluginConfiguration());
+            Assert.Equal([2, 3, 4, 5], frames);
+        }
+        finally
+        {
+            File.Delete(first);
+            File.Delete(second);
+            File.Delete(joined);
         }
     }
 
