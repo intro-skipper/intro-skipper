@@ -28,6 +28,10 @@ internal static class RecapDetectionHelper
     /// </summary>
     internal const double MinimumEndingBlackRun = 2;
 
+    // Shared audio that opens the episode and is closed by black within this many seconds is a
+    // network or studio logo. A recap has footage of its own between its sting and the black.
+    private const double OpeningCardFadeWindow = 2;
+
     /// <summary>
     /// Gets the latest timestamp that recap boundary detection should scan.
     /// </summary>
@@ -122,6 +126,8 @@ internal static class RecapDetectionHelper
     /// <see cref="ColdOpenStartThreshold"/>; then it is the latest black frame within
     /// <see cref="ColdOpenLeadInWindow"/> before the sting, or the sting start when there is none.
     /// An anchored recap shorter than <paramref name="minimumRecapDuration"/> is rejected.
+    /// A sting that opens the episode and is closed by black right away is a logo, which gives no
+    /// recap (<see cref="IsOpeningCard"/>).
     /// The caller still runs the result through <see cref="TimeAdjustmentHelper"/>, so a start
     /// within the configured snap threshold of 0 snaps back to 0 and the intro start offset applies.
     /// Changing the end rule needs a new recap sting end token in <c>ConfigHasher</c>.
@@ -132,7 +138,7 @@ internal static class RecapDetectionHelper
     /// <param name="minimumRecapDuration">Minimum recap length in seconds.</param>
     /// <param name="maximumRecapBoundary">Latest allowed recap end in seconds.</param>
     /// <param name="anchorToColdOpen">Whether a leading cold open moves the start off 0.</param>
-    /// <returns>The recap, or <see langword="null"/> when no black run closes it or it is too short.</returns>
+    /// <returns>The recap, or <see langword="null"/> when the sting is an opening logo, no black run closes the recap or it is too short.</returns>
     internal static Segment? BuildRecapFromSting(
         Guid episodeId,
         Segment sting,
@@ -141,6 +147,11 @@ internal static class RecapDetectionHelper
         double maximumRecapBoundary,
         bool anchorToColdOpen)
     {
+        if (IsOpeningCard(sting, blackFrames))
+        {
+            return null;
+        }
+
         var end = FirstBlackRunStart(
             blackFrames,
             MinimumEndingBlackRun,
@@ -178,6 +189,40 @@ internal static class RecapDetectionHelper
     /// <returns>The start of the run in seconds, or <see langword="null"/> when no run qualifies.</returns>
     internal static double? FirstBlackRunStart(IReadOnlyList<BlackFrame> blackFrames, double minimumLength, double earliest, double latest)
     {
+        foreach (var (start, _) in BlackRuns(blackFrames, minimumLength))
+        {
+            if (start >= earliest && start <= latest)
+            {
+                return start;
+            }
+        }
+
+        return null;
+    }
+
+    // Whether the sting opens the episode and the first long black run to outlast it starts before
+    // the sting ends, as for a logo on black, or within OpeningCardFadeWindow after it.
+    private static bool IsOpeningCard(Segment sting, IReadOnlyList<BlackFrame> blackFrames)
+    {
+        if (sting.Start > ColdOpenStartThreshold)
+        {
+            return false;
+        }
+
+        foreach (var (start, end) in BlackRuns(blackFrames, MinimumEndingBlackRun))
+        {
+            if (end > sting.End)
+            {
+                return start < sting.End + OpeningCardFadeWindow;
+            }
+        }
+
+        return false;
+    }
+
+    // The runs of consecutive black frames that last at least minimumLength seconds, in order.
+    private static IEnumerable<(double Start, double End)> BlackRuns(IReadOnlyList<BlackFrame> blackFrames, double minimumLength)
+    {
         var runFirst = 0;
         for (var next = 1; next <= blackFrames.Count; next++)
         {
@@ -188,18 +233,17 @@ internal static class RecapDetectionHelper
 
             var start = blackFrames[runFirst].Time;
             var frames = next - runFirst;
-            if (start >= earliest
-                && start <= latest
-                && frames > 1
-                && (blackFrames[next - 1].Time - start) * frames / (frames - 1) >= minimumLength)
+            if (frames > 1)
             {
-                return start;
+                var length = (blackFrames[next - 1].Time - start) * frames / (frames - 1);
+                if (length >= minimumLength)
+                {
+                    yield return (start, start + length);
+                }
             }
 
             runFirst = next;
         }
-
-        return null;
     }
 
     // The latest black frame time in the closed interval [minimum, maximum], if any.

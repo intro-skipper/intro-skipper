@@ -145,7 +145,8 @@ public class TestRecapDetection
     }
 
     // The sting is 5 s long, the scan window ends at 120 s, and the recap's black frames are
-    // BlackFrameFixtures.RecapBlackFrames: the fade before the sting at 28 s, the end at 90 s.
+    // BlackFrameFixtures.RecapBlackFrames without the ident's black at 8 s, which would make the
+    // sting at 4 s an opening logo: the fade before the sting at 28 s, the end at 90 s.
     [Theory]
     [InlineData(true, 35, 28)]
     [InlineData(false, 35, 0)]
@@ -158,7 +159,7 @@ public class TestRecapDetection
         var recap = RecapDetectionHelper.BuildRecapFromSting(
             episodeId,
             new Segment(episodeId, new TimeRange(stingStart, stingStart + 5)),
-            BlackFrameFixtures.RecapBlackFrames(),
+            [.. BlackFrameFixtures.RecapBlackFrames().Where(frame => frame.Time > 20)],
             minimumRecapDuration: 15,
             maximumRecapBoundary: 120,
             anchor);
@@ -189,6 +190,33 @@ public class TestRecapDetection
             anchorToColdOpen: false);
 
         Assert.Equal(expectedEnd, recap?.End);
+    }
+
+    // The recap would end at the 90 s run in every case. An opening sting that black closes within
+    // 2 s is a logo and gives none, whether it fades to black or plays on black. One followed by
+    // footage, or one that outlasts the black after the logo, still does, and so does the same
+    // card later in the episode.
+    [Theory]
+    [InlineData(0, 3.7, 4.9, 8.6, false)] // a logo that fades to black
+    [InlineData(0, 4.6, 0, 7, false)] // a logo on black
+    [InlineData(0, 11, 5, 17, false)] // a logo, then a title card on black
+    [InlineData(0, 3.7, 5.8, 8.6, true)] // footage before the black
+    [InlineData(0, 3.7, 4.9, 5.9, true)] // the black is a 1.5 s cut
+    [InlineData(0, 9, 3.6, 6.6, true)] // a logo, black, then a recap card
+    [InlineData(20, 23.7, 24.9, 28.6, true)] // the card does not open the episode
+    public void BuildRecapFromSting_IgnoresAnOpeningLogo(double stingStart, double stingEnd, double blackStart, double blackEnd, bool detected)
+    {
+        var episodeId = Guid.NewGuid();
+
+        var recap = RecapDetectionHelper.BuildRecapFromSting(
+            episodeId,
+            new Segment(episodeId, new TimeRange(stingStart, stingEnd)),
+            [.. BlackFrameFixtures.CreateDenseFrames(blackStart, blackEnd, 100), .. BlackFrameFixtures.CreateDenseFrames(90, 92.5, 100)],
+            minimumRecapDuration: 30,
+            maximumRecapBoundary: 120,
+            anchorToColdOpen: false);
+
+        Assert.Equal(detected ? 90 : null, recap?.End);
     }
 
     // A black frame at 28 s and a run at 41 s close a 0-41 recap, but anchoring to 28 leaves
