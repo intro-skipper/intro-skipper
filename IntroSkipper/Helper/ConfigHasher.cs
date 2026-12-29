@@ -51,11 +51,12 @@ internal static class ConfigHasher
     private const string SubtitleRecapEndToken = "|subtitleRecapEnd=black2";
 
     // Chromaprint recaps end at the first black run of at least 2 s after the sting, no longer at
-    // the latest black frame before the boundary (RecapDetectionHelper.BuildRecapFromSting). It
+    // the latest black frame before the boundary (RecapDetectionHelper.BuildRecapFromSting), and
+    // an opening sting that black closes within 2 s is a logo, which gives no recap. It
     // sits in the conventional part of every Recap hash, so each season reruns Recap once; the
     // fingerprints and the black-frame scan come from the detection cache. Bump it when that rule
     // changes.
-    private const string RecapStingEndToken = "|stingEnd=black2";
+    private const string RecapStingEndToken = "|stingEnd=black2|openingCard=fade2";
 
     // With UseEmbeddedChaptersForAnalysis on, analysis reads the chapters embedded in the media
     // file instead of Jellyfin's chapter table. Present only while the setting is on, so the
