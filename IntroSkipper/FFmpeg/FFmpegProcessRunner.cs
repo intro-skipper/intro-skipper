@@ -23,6 +23,17 @@ internal sealed partial class FFmpegProcessRunner(ILogger logger)
     private readonly ILogger _logger = logger;
 
     /// <summary>
+    /// Gets how long to wait for ffmpeg to exit and close its output after killing it on timeout
+    /// or cancellation before returning anyway.
+    /// </summary>
+    internal TimeSpan KillWait { get; init; } = TimeSpan.FromSeconds(5);
+
+    /// <summary>
+    /// Gets the action that kills the ffmpeg process tree.
+    /// </summary>
+    internal Action<Process> KillProcess { get; init; } = static process => process.Kill(entireProcessTree: true);
+
+    /// <summary>
     /// Runs a process to completion and returns its standard output.
     /// </summary>
     /// <param name="processPath">Executable to start.</param>
@@ -138,27 +149,49 @@ internal sealed partial class FFmpegProcessRunner(ILogger logger)
 
             using var timeoutCts = new CancellationTokenSource(timeout);
             using var waitCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, timeoutCts.Token);
-            var timedOut = false;
-            try
-            {
-                await process.WaitForExitAsync(waitCts.Token).ConfigureAwait(false);
-            }
-            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
-            {
-                KillProcessTree(process);
-            }
-            catch (OperationCanceledException) when (timeoutCts.IsCancellationRequested)
-            {
-                LogFfmpegExitTimeout(_logger, timeout);
-                KillProcessTree(process);
-                timedOut = true;
-            }
+            var readingTask = (Task)reading;
+            await Task.WhenAll(process.WaitForExitAsync(waitCts.Token), readingTask.WaitAsync(waitCts.Token))
+                .ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
 
-            await process.WaitForExitAsync(CancellationToken.None).ConfigureAwait(false);
+            var timedOut = false;
+            if (!process.HasExited || !readingTask.IsCompleted)
+            {
+                timedOut = !cancellationToken.IsCancellationRequested && timeoutCts.IsCancellationRequested;
+                if (timedOut)
+                {
+                    LogFfmpegExitTimeout(_logger, timeout);
+                }
+
+                KillProcessTree(process);
+                using var killCts = new CancellationTokenSource(KillWait);
+                await Task.WhenAll(process.WaitForExitAsync(killCts.Token), readingTask.WaitAsync(killCts.Token))
+                    .ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+
+                if (!process.HasExited || !readingTask.IsCompleted)
+                {
+                    // Observe any later fault from the abandoned reader so it does not surface as
+                    // an unobserved task exception once this call returns.
+                    _ = readingTask.ContinueWith(
+                        static left => left.Exception,
+                        CancellationToken.None,
+                        TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously,
+                        TaskScheduler.Default);
+                    if (timedOut)
+                    {
+                        LogFfmpegDidNotExitAfterKill(_logger, (int)KillWait.TotalMilliseconds);
+                    }
+
+                    cancellationToken.ThrowIfCancellationRequested();
+                    if (timedOut)
+                    {
+                        throw new TimeoutException($"ffmpeg process was killed after not exiting within {timeout}ms and did not exit within {(int)KillWait.TotalMilliseconds}ms");
+                    }
+                }
+            }
 
             // A read that the kill above cut short may fault. Its fault is observed here but loses
             // to the cancellation or timeout below.
-            await ((Task)reading).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+            await readingTask.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
 
             cancellationToken.ThrowIfCancellationRequested();
             if (timedOut)
@@ -231,10 +264,10 @@ internal sealed partial class FFmpegProcessRunner(ILogger logger)
         {
             if (!process.HasExited)
             {
-                process.Kill(entireProcessTree: true);
+                KillProcess(process);
             }
         }
-        catch (InvalidOperationException ex)
+        catch (Exception ex) when (ex is InvalidOperationException or ObjectDisposedException)
         {
             LogFfmpegProcessAlreadyGone(_logger, ex);
         }
@@ -254,6 +287,9 @@ internal sealed partial class FFmpegProcessRunner(ILogger logger)
 
     [LoggerMessage(Level = LogLevel.Warning, Message = "ffmpeg did not exit within {TimeoutMs}ms; killing process")]
     private static partial void LogFfmpegExitTimeout(ILogger logger, int timeoutMs);
+
+    [LoggerMessage(Level = LogLevel.Warning, Message = "ffmpeg did not exit and close its output within {KillWaitMs}ms after being killed")]
+    private static partial void LogFfmpegDidNotExitAfterKill(ILogger logger, int killWaitMs);
 
     [LoggerMessage(Level = LogLevel.Warning, Message = "Failed to kill ffmpeg process tree: {Message}")]
     private static partial void LogFfmpegKillFailed(ILogger logger, string message);
