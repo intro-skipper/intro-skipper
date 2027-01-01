@@ -1374,8 +1374,8 @@ public sealed class TestCacheOperations
     /// yuv420p10le first. Other sources, and every software run, convert directly.
     /// </summary>
     [Theory]
-    [InlineData("yuv420p10le", "-vf format=yuv420p10le,format=yuv420p,showinfo")]
-    [InlineData("yuv420p", "-vf format=yuv420p,showinfo")]
+    [InlineData("yuv420p10le", "-vf format=yuv420p10le,format=yuv420p,sidedata=mode=delete,showinfo")]
+    [InlineData("yuv420p", "-vf format=yuv420p,sidedata=mode=delete,showinfo")]
     public async Task KeyframeScan_ConvertsA10BitHardwareFrameThrough10BitFirst(string pixelFormat, string hardwareFilters)
     {
         using var scope = new CachingPluginScope();
@@ -1388,7 +1388,7 @@ public sealed class TestCacheOperations
         Assert.Collection(
             logger.Processes.Where(process => process.Contains("rawvideo", StringComparison.Ordinal)),
             hardware => Assert.Contains(hardwareFilters, hardware, StringComparison.Ordinal),
-            software => Assert.Contains("-vf format=yuv420p,showinfo", software, StringComparison.Ordinal));
+            software => Assert.Contains("-vf format=yuv420p,sidedata=mode=delete,showinfo", software, StringComparison.Ordinal));
     }
 
     /// <summary>
@@ -1489,6 +1489,45 @@ public sealed class TestCacheOperations
         {
             Assert.DoesNotContain("-ss ", run, StringComparison.Ordinal);
         }
+    }
+
+    /// <summary>
+    /// Video scans pass <c>-nostats</c> and <c>-export_side_data film_grain</c>; the keyframe scans
+    /// also drop frame side data before <c>showinfo</c> logs. Info queries omit <c>-nostats</c>.
+    /// </summary>
+    [Theory]
+    [InlineData("keyframes", true)]
+    [InlineData("recap", false)]
+    [InlineData("intervals", false)]
+    [InlineData("legacy", false)]
+    [InlineData("keyframe times", true)]
+    [InlineData("cut", false)]
+    public async Task VideoScans_PassNostatsAndSkipFilmGrain(string scan, bool expectsSideDataDelete)
+    {
+        using var scope = new CachingPluginScope();
+        using var ffmpeg = new FakeFfmpegScript(string.Empty, [], probe: ProbeLog("h264", "yuv420p"));
+        var logger = new ScanLogger();
+
+        await RunScan(scope.CreateFFmpegService(logger), scan, FailedRunEpisode(), scope.Config);
+
+        var run = Assert.Single(logger.Processes, process => !process.Contains("-frames:v 0", StringComparison.Ordinal));
+        Assert.Contains("-nostats", run, StringComparison.Ordinal);
+        Assert.Contains("-export_side_data film_grain", run, StringComparison.Ordinal);
+        if (expectsSideDataDelete)
+        {
+            Assert.Contains("sidedata=mode=delete,showinfo", run, StringComparison.Ordinal);
+        }
+    }
+
+    [FactSkipFFmpegTests]
+    public async Task VersionProbe_OmitsNostats()
+    {
+        using var scope = new CachingPluginScope();
+        var logger = new ScanLogger();
+
+        Assert.True(await scope.CreateFFmpegService(logger).CheckFFmpegVersionAsync());
+        Assert.NotEmpty(logger.Processes);
+        Assert.All(logger.Processes, process => Assert.DoesNotContain("-nostats", process, StringComparison.Ordinal));
     }
 
     /// <summary>
