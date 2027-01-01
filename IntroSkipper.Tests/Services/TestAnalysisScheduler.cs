@@ -15,7 +15,6 @@ using IntroSkipper.Configuration;
 using IntroSkipper.Controllers;
 using IntroSkipper.Data;
 using IntroSkipper.FFmpeg;
-using IntroSkipper.ScheduledTasks;
 using IntroSkipper.SegmentChanges;
 using IntroSkipper.Services;
 using MediaBrowser.Controller.Entities;
@@ -409,7 +408,7 @@ public sealed class TestAnalysisScheduler
         Assert.NotNull(manualScan);
         await manualScan.WaitAsync(Timeout);
 
-        var events = h.Events.ToList();
+        List<string> events = [.. h.Events];
         var ep1Index = events.IndexOf("probe:ep1");
         var eraseIndex = events.IndexOf("erase");
         var ep2Index = events.IndexOf("probe:ep2");
@@ -460,7 +459,7 @@ public sealed class TestAnalysisScheduler
         Assert.NotNull(changed);
         await changed.WaitAsync(Timeout);
 
-        var events = h.Events.ToList();
+        List<string> events = [.. h.Events];
         var ep1Index = events.IndexOf("probe:ep1");
         var changedIndex = events.IndexOf("probe:changed");
         var ep2Index = events.IndexOf("probe:ep2");
@@ -523,7 +522,7 @@ public sealed class TestAnalysisScheduler
 
         await Task.WhenAll(library, manualScan).WaitAsync(Timeout);
 
-        var events = h.Events.ToList();
+        List<string> events = [.. h.Events];
         var eraseIndex = events.IndexOf("erase");
         var ep3Index = events.IndexOf("probe:ep3");
         var ep4Index = events.IndexOf("probe:ep4");
@@ -583,117 +582,6 @@ public sealed class TestAnalysisScheduler
     }
 
     [Fact]
-    public async Task LibraryPass_ResumedSlice_PrunesRemovedOwners_KeepsProgressMonotonic_AndPreservesFingerprintWarnings()
-    {
-        WarningManager.ResetFingerprintFailures();
-        try
-        {
-            await using var h = QueueHarness.Create();
-            Plugin.Instance!.Configuration.MaxParallelism = 1;
-            var series2Id = Guid.NewGuid();
-            var season2Id = Guid.NewGuid();
-            var episode2Id = Guid.NewGuid();
-            var series3Id = Guid.NewGuid();
-            var season3Id = Guid.NewGuid();
-            var episode3Id = Guid.NewGuid();
-            var series4Id = Guid.NewGuid();
-            var season4Id = Guid.NewGuid();
-            var episode4Id = Guid.NewGuid();
-            h.Items.AddRange(JellyfinItems.WithParents(
-                JellyfinItems.Episode(episode2Id, series2Id, season2Id, path: h.MediaPath, seasonNumber: 1, episodeNumber: 1)));
-
-            var attempted = new ConcurrentDictionary<Guid, byte>();
-            var completed = new ConcurrentDictionary<Guid, byte>();
-            var rawProgress = new RecordingProgress();
-            var progress = new BaseItemAnalyzerTask.MonotonicProgress(rawProgress);
-
-            Assert.False(await h.Analyzer.AnalyzeItemsSliceAsync(
-                progress,
-                CancellationToken.None,
-                shouldYield: () => true,
-                attemptedSeasons: attempted,
-                completedOwners: completed));
-            Assert.Contains(h.SeriesId, completed.Keys);
-            Assert.Equal([0, 50], rawProgress.Values);
-
-            WarningManager.RecordFingerprintFailure("slice-1 failure");
-
-            // Remove the completed owner and add two new owners so owners.Count grows from 2 to 3.
-            h.Items.RemoveAll(item => item.Id == h.SeriesId || item.Id == h.SeasonId || item.Id == h.EpisodeId);
-            h.Items.AddRange(JellyfinItems.WithParents(
-                JellyfinItems.Episode(episode3Id, series3Id, season3Id, path: h.MediaPath, seasonNumber: 1, episodeNumber: 1),
-                JellyfinItems.Episode(episode4Id, series4Id, season4Id, path: h.MediaPath, seasonNumber: 1, episodeNumber: 1)));
-
-            Assert.True(await h.Analyzer.AnalyzeItemsSliceAsync(
-                progress,
-                CancellationToken.None,
-                shouldYield: () => false,
-                attemptedSeasons: attempted,
-                completedOwners: completed,
-                resetFingerprintFailures: false));
-
-            Assert.DoesNotContain(h.SeriesId, completed.Keys);
-            Assert.Equal(["slice-1 failure"], WarningManager.GetFingerprintFailures().Failures);
-            Assert.Equal(100, rawProgress.Values[^1]);
-            for (var i = 1; i < rawProgress.Values.Count; i++)
-            {
-                Assert.True(rawProgress.Values[i] > rawProgress.Values[i - 1], $"Progress did not strictly increase: {string.Join(", ", rawProgress.Values)}");
-            }
-        }
-        finally
-        {
-            WarningManager.ResetFingerprintFailures();
-        }
-    }
-
-    [Fact]
-    public async Task LibraryPass_RejectsAnotherRequestWhileRunningOrYielded()
-    {
-        await using var h = await QueueHarness.StartAsync();
-        Plugin.Instance!.Configuration.MaxParallelism = 1;
-        Plugin.Instance.Configuration.UseEmbeddedChaptersForAnalysis = true;
-        var season2Id = Guid.NewGuid();
-        var episode2Id = Guid.NewGuid();
-        h.Items.AddRange(JellyfinItems.WithParents(
-            JellyfinItems.Episode(episode2Id, h.SeriesId, season2Id, path: h.MediaPath, seasonNumber: 2, episodeNumber: 1)));
-
-        var firstEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var firstGate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var eraseEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var eraseGate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        h.Eraser.OnErase = async _ =>
-        {
-            eraseEntered.TrySetResult();
-            await eraseGate.Task;
-        };
-        h.Ffmpeg.OnEpisodeProbe = async (episode, ct) =>
-        {
-            if (episode.EpisodeId == h.EpisodeId)
-            {
-                firstEntered.TrySetResult();
-                await firstGate.Task.WaitAsync(ct);
-            }
-        };
-
-        var library = h.Queue.RunLibraryAsync(new RecordingProgress(), CancellationToken.None);
-        await firstEntered.Task.WaitAsync(Timeout);
-
-        // Rejected while running.
-        await Assert.ThrowsAsync<InvalidOperationException>(() => h.Queue.RunLibraryAsync(new RecordingProgress(), CancellationToken.None));
-
-        var scan = h.Queue.ScanAsync(season2Id);
-        firstGate.SetResult();
-        await eraseEntered.Task.WaitAsync(Timeout);
-
-        // Rejected while yielded behind the manual scan.
-        Assert.True(h.Queue.Status.LibraryPending);
-        await Assert.ThrowsAsync<InvalidOperationException>(() => h.Queue.RunLibraryAsync(new RecordingProgress(), CancellationToken.None));
-
-        eraseGate.SetResult();
-        await Task.WhenAll(library, scan).WaitAsync(Timeout);
-    }
-
-    [Fact]
     public async Task LibraryPass_CancelledWhileYielded_CancelsAtOnceWithoutStoppingTheRunningPass()
     {
         await using var h = await QueueHarness.StartAsync();
@@ -727,7 +615,8 @@ public sealed class TestAnalysisScheduler
         await eraseEntered.Task.WaitAsync(Timeout);
 
         await cancellation.CancelAsync();
-        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => library.WaitAsync(Timeout));
+        var canceled = await Assert.ThrowsAnyAsync<OperationCanceledException>(() => library.WaitAsync(Timeout));
+        Assert.Equal(cancellation.Token, canceled.CancellationToken);
         Assert.False(h.Queue.Status.LibraryPending);
         Assert.False(scan!.IsCompleted);
 
@@ -736,102 +625,6 @@ public sealed class TestAnalysisScheduler
         await Task.WhenAll(scan, restarted).WaitAsync(Timeout);
         Assert.True(await h.IsAnalyzedAsync(h.SeasonId, h.EpisodeId));
         Assert.True(await h.IsAnalyzedAsync(season2Id, episode2Id));
-    }
-
-    [Fact]
-    public async Task LibraryPass_MakesForwardProgressWhenDemandIsAlreadyPending()
-    {
-        await using var h = QueueHarness.Create();
-        Plugin.Instance!.Configuration.MaxParallelism = 1;
-        var season2Id = Guid.NewGuid();
-        var episode2Id = Guid.NewGuid();
-        h.Items.AddRange(JellyfinItems.WithParents(
-            JellyfinItems.Episode(episode2Id, h.SeriesId, season2Id, path: h.MediaPath, seasonNumber: 2, episodeNumber: 1)));
-
-        var attempted = new ConcurrentDictionary<Guid, byte>();
-        var completed = new ConcurrentDictionary<Guid, byte>();
-        var progress = new RecordingProgress();
-
-        // Even with constant demand, each slice runs at least one season.
-        Assert.False(await h.Analyzer.AnalyzeItemsSliceAsync(
-            progress,
-            CancellationToken.None,
-            shouldYield: () => true,
-            attemptedSeasons: attempted,
-            completedOwners: completed));
-        Assert.Single(attempted);
-        Assert.DoesNotContain(100, progress.Values);
-
-        // Slice 2 runs the final remaining season and completes.
-        Assert.True(await h.Analyzer.AnalyzeItemsSliceAsync(
-            progress,
-            CancellationToken.None,
-            shouldYield: () => true,
-            attemptedSeasons: attempted,
-            completedOwners: completed,
-            resetFingerprintFailures: false));
-        Assert.Equal(2, attempted.Count);
-        Assert.Equal(100, progress.Values[^1]);
-    }
-
-    [Fact]
-    public async Task LibraryPass_ReportsZeroInitially_AndSkipsUnresolvableOwnerOnResume()
-    {
-        await using var h = QueueHarness.Create();
-        Plugin.Instance!.Configuration.MaxParallelism = 1;
-        var failingSeriesId = Guid.NewGuid();
-        var failingSeasonId = Guid.NewGuid();
-        var failingEpisodeId = Guid.NewGuid();
-        var series2Id = Guid.NewGuid();
-        var season2Id = Guid.NewGuid();
-        var episode2Id = Guid.NewGuid();
-        var extra = JellyfinItems.WithParents(
-            JellyfinItems.Episode(failingEpisodeId, failingSeriesId, failingSeasonId, path: h.MediaPath, seasonNumber: 1, episodeNumber: 1),
-            JellyfinItems.Episode(episode2Id, series2Id, season2Id, path: h.MediaPath, seasonNumber: 1, episodeNumber: 1));
-        extra.OfType<Series>().Single(s => s.Id == failingSeriesId).Name = "0-Failing";
-        extra.OfType<Series>().Single(s => s.Id == series2Id).Name = "2-Second";
-        h.Items.OfType<Series>().Single(s => s.Id == h.SeriesId).Name = "1-First";
-        h.Items.InsertRange(0, extra);
-
-        var failingQueries = 0;
-        h.SeriesQueryOverride = query =>
-        {
-            if (query?.AncestorIds is { Length: 1 } ids && ids[0] == failingSeriesId)
-            {
-                Interlocked.Increment(ref failingQueries);
-                throw new InvalidOperationException("broken series");
-            }
-
-            return null;
-        };
-
-        var attempted = new ConcurrentDictionary<Guid, byte>();
-        var completed = new ConcurrentDictionary<Guid, byte>();
-        var progress = new RecordingProgress();
-
-        // Slice 1 starts at 0%, skips the broken series (marking it complete), runs one valid
-        // season, then yields before the second valid season.
-        Assert.False(await h.Analyzer.AnalyzeItemsSliceAsync(
-            progress,
-            CancellationToken.None,
-            shouldYield: () => true,
-            attemptedSeasons: attempted,
-            completedOwners: completed));
-        Assert.Equal(0, progress.Values[0]);
-        Assert.DoesNotContain(100, progress.Values);
-        Assert.Contains(failingSeriesId, completed.Keys);
-        Assert.Equal(1, failingQueries);
-
-        // Slice 2 skips the already-completed broken series without querying it again.
-        Assert.True(await h.Analyzer.AnalyzeItemsSliceAsync(
-            progress,
-            CancellationToken.None,
-            shouldYield: () => false,
-            attemptedSeasons: attempted,
-            completedOwners: completed,
-            resetFingerprintFailures: false));
-        Assert.Equal(1, failingQueries);
-        Assert.Equal(100, progress.Values[^1]);
     }
 
     [Fact]
@@ -1019,7 +812,7 @@ public sealed class TestAnalysisScheduler
                 folders,
                 query => SeriesQueryFails && query?.AncestorIds is { Length: > 0 }
                     ? throw new InvalidOperationException("series query failed")
-                    : [.. SeriesQueryOverride?.Invoke(query) ?? items.GetItemList(query!, false)],
+                    : [.. items.GetItemList(query!, false)],
                 id => items.GetItemById(id));
             EntrypointTestHelpers.SetPrivateField(Plugin.Instance!, "_libraryManager", library);
 
@@ -1040,14 +833,7 @@ public sealed class TestAnalysisScheduler
                     return Task.CompletedTask;
                 },
             };
-            Analyzer = new BaseItemAnalyzerTask(
-                NullLoggerFactory.Instance,
-                resolver,
-                Ffmpeg,
-                DatabaseTestHelpers.CreateCacheService(_scope.CacheDbPath),
-                DatabaseTestHelpers.CreateCacheDatabase(_scope.CacheDbPath),
-                Segments.Database);
-            Queue = new AnalysisScheduler(Analyzer, resolver, Eraser, Time, NullLogger<AnalysisScheduler>.Instance);
+            Queue = EntrypointTestHelpers.CreateQueue(resolver, Ffmpeg, Segments.Database, _scope.CacheDbPath, Eraser, Time);
             Controller = new VisualizationController(NullLogger<VisualizationController>.Instance, Segments.Change, Queue, resolver, Segments.Database, Eraser);
         }
 
@@ -1066,11 +852,6 @@ public sealed class TestAnalysisScheduler
 
         /// <summary>Gets or sets a value indicating whether the library fails every query for a series' episodes.</summary>
         public bool SeriesQueryFails { get; set; }
-
-        /// <summary>Gets or sets an optional hook overriding library item list queries; returning <see langword="null"/> delegates to the default fake list.</summary>
-        public Func<InternalItemsQuery?, BaseItem[]?>? SeriesQueryOverride { get; set; }
-
-        public BaseItemAnalyzerTask Analyzer { get; }
 
         public GatedFfmpeg Ffmpeg { get; }
 

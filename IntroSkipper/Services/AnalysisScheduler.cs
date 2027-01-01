@@ -2,7 +2,6 @@
 // SPDX-FileCopyrightText: 2026 AbandonedCart
 // SPDX-License-Identifier: GPL-3.0-only
 
-using System.Collections.Concurrent;
 using System.Threading.Channels;
 using IntroSkipper.FFmpeg;
 using IntroSkipper.Manager;
@@ -379,18 +378,14 @@ public sealed partial class AnalysisScheduler(
         {
             _libraryRequest = null;
             library.IsContinuation = false;
-            var resetFingerprintFailures = !library.HasStarted;
-            library.HasStarted = true;
             return (new Pass(
                 PassKind.Library,
                 null,
                 cancellationToken => _analyzer.AnalyzeItemsSliceAsync(
-                    library.Progress,
+                    library.Session.Progress,
                     cancellationToken,
                     shouldYield: ShouldYieldLibrary,
-                    attemptedSeasons: library.AttemptedSeasons,
-                    completedOwners: library.CompletedOwners,
-                    resetFingerprintFailures: resetFingerprintFailures),
+                    session: library.Session),
                 [library.Completion],
                 null,
                 library,
@@ -620,18 +615,11 @@ public sealed partial class AnalysisScheduler(
 
     private sealed class LibraryRequest(IProgress<double> progress, TaskCompletionSource completion, CancellationToken cancellationToken)
     {
-        public IProgress<double> Progress { get; } = progress as BaseItemAnalyzerTask.MonotonicProgress
-            ?? new BaseItemAnalyzerTask.MonotonicProgress(progress);
+        public BaseItemAnalyzerTask.LibrarySliceSession Session { get; } = new(progress);
 
         public TaskCompletionSource Completion { get; } = completion;
 
         public CancellationToken CancellationToken { get; } = cancellationToken;
-
-        public ConcurrentDictionary<Guid, byte> AttemptedSeasons { get; } = new();
-
-        public ConcurrentDictionary<Guid, byte> CompletedOwners { get; } = new();
-
-        public bool HasStarted { get; set; }
 
         public bool IsContinuation { get; set; }
     }
