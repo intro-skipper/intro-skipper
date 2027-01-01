@@ -71,10 +71,19 @@ internal static partial class FFmpegOutputParser
         return [.. silenceRanges];
     }
 
-    // Reads the keyframe times a showinfo@token instance lists, each line from its log context on.
-    internal static double[] ParseKeyFrames(string raw, FilterInstance showinfo, double rangeStart, ILogger? logger = null)
+    // Read integer PTS rather than pts_time, whose printed precision can lose source ticks.
+    internal static double[] ParseKeyFrames(
+        string raw,
+        FilterInstance showinfo,
+        double seekSeconds,
+        long formatStartTimeMicroseconds,
+        ILogger? logger = null)
     {
         var keyframes = new List<double>();
+        long numerator = 0;
+        long denominator = 0;
+        var seekMicroseconds = checked((long)Math.Round(seekSeconds * 1_000_000, MidpointRounding.AwayFromZero));
+        var inputTimestampMicroseconds = checked(seekMicroseconds + formatStartTimeMicroseconds);
 
         foreach (var line in raw.Split('\n', StringSplitOptions.RemoveEmptyEntries))
         {
@@ -83,26 +92,82 @@ internal static partial class FFmpegOutputParser
                 continue;
             }
 
-            var ptsIndex = message.IndexOf("pts_time:", StringComparison.OrdinalIgnoreCase);
-            if (ptsIndex == -1)
+            if (KeyframeTimeBaseRegex().Match(message) is { Success: true } timeBase)
+            {
+                numerator = long.Parse(timeBase.Groups["num"].Value, CultureInfo.InvariantCulture);
+                denominator = long.Parse(timeBase.Groups["den"].Value, CultureInfo.InvariantCulture);
+                continue;
+            }
+
+            var frame = KeyframePtsRegex().Match(message);
+            if (!frame.Success)
             {
                 continue;
             }
 
-            var ptsTimeStr = message[(ptsIndex + 9)..].Split(' ', 2)[0];
+            var ptsText = frame.Groups["pts"].Value;
+            if (denominator == 0)
+            {
+                throw new InvalidDataException("A keyframe PTS was logged without its showinfo time base.");
+            }
 
-            if (double.TryParse(ptsTimeStr, CultureInfo.InvariantCulture, out var timestamp))
+            if (!long.TryParse(ptsText, CultureInfo.InvariantCulture, out var pts))
             {
-                keyframes.Add(timestamp + rangeStart);
+                if (logger is not null)
+                {
+                    LogFailedToParseTimestamp(logger, ptsText, line);
+                }
+
+                continue;
             }
-            else if (logger is not null)
+
+            // ffmpeg subtracts the seek plus the format start time from input PTS,
+            // rescaling that offset to stream ticks with nearest rounding. Restore the
+            // same offset, then move back to the format's zero-based media clock.
+            var restoredPts = (Int128)pts + RescaleMicrosecondsToStreamTicks(inputTimestampMicroseconds, numerator, denominator);
+            var scaled = restoredPts;
+            scaled *= numerator;
+            scaled *= TimeSpan.TicksPerSecond;
+            scaled *= 1_000_000;
+            var formatStartTicks = (Int128)formatStartTimeMicroseconds;
+            formatStartTicks *= TimeSpan.TicksPerSecond;
+            formatStartTicks *= denominator;
+            scaled -= formatStartTicks;
+            var divisor = (Int128)denominator * 1_000_000;
+            var ticks = scaled / divisor;
+            if (scaled % divisor > 0)
             {
-                LogFailedToParseTimestamp(logger, ptsTimeStr, line);
+                ticks++;
             }
+
+            keyframes.Add((double)ticks / TimeSpan.TicksPerSecond);
         }
 
         return [.. keyframes];
     }
+
+    private static Int128 RescaleMicrosecondsToStreamTicks(long microseconds, long numerator, long denominator)
+    {
+        var dividend = (Int128)microseconds * denominator;
+        var divisor = (Int128)numerator * 1_000_000;
+        var ticks = dividend / divisor;
+        var remainder = dividend % divisor;
+        if ((remainder < 0 ? -remainder : remainder) * 2 >= divisor)
+        {
+            ticks += dividend < 0 ? -1 : 1;
+        }
+
+        return ticks;
+    }
+
+    [GeneratedRegex(@"config in time_base: (?<num>[1-9]\d*)/(?<den>[1-9]\d*)")]
+    private static partial Regex KeyframeTimeBaseRegex();
+
+    [GeneratedRegex(@"\bstart: (?<seconds>-?(?:\d+(?:\.\d*)?|\.\d+))")]
+    private static partial Regex InputStartTimeRegex();
+
+    [GeneratedRegex(@"\bpts:\s*(?<pts>\S+)\s+pts_time:")]
+    private static partial Regex KeyframePtsRegex();
 
     // Reads the frames a blackframe@token instance reports, each line from its log context on.
     internal static BlackFrame[] ParseBlackFrames(string raw, FilterInstance blackframe)
@@ -267,9 +332,17 @@ internal static partial class FFmpegOutputParser
     {
         var inputs = new Dictionary<string, Match>(StringComparer.Ordinal);
         var inBlock = false;
+        long formatStartTimeMicroseconds = 0;
         foreach (var line in raw.Split('\n'))
         {
             var text = line.TrimEnd('\r');
+            if (text.StartsWith("  Duration:", StringComparison.Ordinal)
+                && InputStartTimeRegex().Match(text) is { Success: true } startTime
+                && decimal.TryParse(startTime.Groups["seconds"].Value, NumberStyles.Float, CultureInfo.InvariantCulture, out var seconds))
+            {
+                formatStartTimeMicroseconds = checked((long)decimal.Round(seconds * 1_000_000, 0, MidpointRounding.AwayFromZero));
+            }
+
             if (!inBlock)
             {
                 inBlock = text == "Stream mapping:";
@@ -289,7 +362,7 @@ internal static partial class FFmpegOutputParser
             if (_mappedStreamRegex.Match(text) is { Success: true } match)
             {
                 var input = inputs.GetValueOrDefault(match.Groups["stream"].Value);
-                return new(match.Groups["codec"].Value, input?.Groups["format"].Value, input?.Groups["profile"].Value);
+                return new(match.Groups["codec"].Value, input?.Groups["format"].Value, input?.Groups["profile"].Value, formatStartTimeMicroseconds);
             }
         }
 
@@ -484,5 +557,6 @@ internal static partial class FFmpegOutputParser
     /// <param name="Codec">The codec name, such as <c>hevc</c>.</param>
     /// <param name="PixelFormat">The pixel format the input dump gives it, such as <c>yuv420p10le</c>, or <see langword="null"/> when the dump gives none.</param>
     /// <param name="Profile">The parenthesized text after the codec in the input dump, the profile and any container tag, such as <c>(Main 10) (hvc1 / 0x31637668)</c>, or <see langword="null"/> when the dump does not list the stream.</param>
-    internal sealed record VideoStream(string Codec, string? PixelFormat, string? Profile);
+    /// <param name="FormatStartTimeMicroseconds">The format start time from the input dump, in microseconds.</param>
+    internal sealed record VideoStream(string Codec, string? PixelFormat, string? Profile, long FormatStartTimeMicroseconds);
 }

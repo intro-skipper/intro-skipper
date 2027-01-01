@@ -70,10 +70,11 @@ public sealed partial class DetectionCacheService(ILogger<DetectionCacheService>
 
             var expectedHash = ConfigHasher.DetectionCache(config, type, mode, cacheVariant);
             var hashlessAllowed = string.IsNullOrEmpty(entry.ConfigHash)
+                && type != CacheEntryType.Keyframe
                 && !(type == CacheEntryType.Chromaprint && start <= 0);
             var hashMatches = hashlessAllowed
                 || string.Equals(entry.ConfigHash, expectedHash, StringComparison.Ordinal)
-                || string.Equals(entry.ConfigHash, legacyConfigHash, StringComparison.Ordinal);
+                || (type != CacheEntryType.Keyframe && string.Equals(entry.ConfigHash, legacyConfigHash, StringComparison.Ordinal));
 
             // Chromaprint rows contain raw fingerprint points.  Older releases also put
             // processing settings in their hash, so a changed comparison setting must not
