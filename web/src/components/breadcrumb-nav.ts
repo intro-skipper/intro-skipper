@@ -78,6 +78,10 @@ export function breadcrumbNav(opts: BreadcrumbNavOptions): {
         searchInput.removeAttribute("aria-activedescendant");
     }
 
+    function startsLibrary(index: number): boolean {
+        return currentResults[index - 1]?.LibraryId !== currentResults[index].LibraryId;
+    }
+
     function renderBatch(batch: HTMLElement): void {
         if (batch.firstChild) return;
         batch.style.blockSize = "";
@@ -85,7 +89,7 @@ export function breadcrumbNav(opts: BreadcrumbNavOptions): {
         const end = Math.min(start + RESULT_BATCH_SIZE, currentResults.length);
         for (let i = start; i < end; i++) {
             const show = currentResults[i];
-            if (currentResults[i - 1]?.LibraryId !== show.LibraryId) {
+            if (startsLibrary(i)) {
                 batch.append(el("div", { className: "ts-search-group-label" }, show.LibraryName));
             }
             const option = el(
@@ -120,7 +124,12 @@ export function breadcrumbNav(opts: BreadcrumbNavOptions): {
         }, { root: resultsEl, rootMargin: "320px 0px" });
         for (let i = 0; i < currentResults.length; i += RESULT_BATCH_SIZE) {
             const batch = el("div", { "data-start": String(i) });
-            batch.style.blockSize = `${Math.min(RESULT_BATCH_SIZE, currentResults.length - i) * 1.75}rem`;
+            const end = Math.min(i + RESULT_BATCH_SIZE, currentResults.length);
+            let rows = end - i;
+            for (let j = i; j < end; j++) {
+                if (startsLibrary(j)) rows++;
+            }
+            batch.style.blockSize = `calc(${rows} * var(--is-search-row-height))`;
             resultsEl.append(batch);
             observer.observe(batch);
         }

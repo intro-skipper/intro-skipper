@@ -179,25 +179,25 @@ export function exclusionListField(
     // Suggestions are fetched on first focus so rendering the tab costs no requests.
     const loadSuggestions = behaviour.suggestions;
     if (loadSuggestions) {
+        const status = el("div", { className: "status-message", role: "status" });
         input.setAttribute("list", suggestionsId);
-        container.append(datalist);
+        inputRow.after(datalist, status);
         input.addEventListener("input", refreshSuggestions, { signal });
 
-        input.addEventListener(
-            "focus",
-            () => {
-                loadSuggestions()
-                    .then((values) => {
-                        if (signal.aborted) return;
-                        suggestions = trimmedEntries(values);
-                        refreshSuggestions();
-                    })
-                    .catch((error: unknown) => {
-                        if (!isAbortError(error)) console.error("Failed to load exclusion suggestions", error);
-                    });
-            },
-            { once: true, signal },
-        );
+        const load = async () => {
+            status.textContent = "";
+            try {
+                const values = await loadSuggestions();
+                if (signal.aborted) return;
+                suggestions = trimmedEntries(values);
+                refreshSuggestions();
+            } catch (error) {
+                if (signal.aborted || isAbortError(error)) return;
+                status.textContent = "Suggestions unavailable. You can still type a value.";
+                input.addEventListener("focus", load, { once: true, signal });
+            }
+        };
+        input.addEventListener("focus", load, { once: true, signal });
     }
 
     return container;

@@ -209,6 +209,7 @@
     }
 
     .ts-search-results {
+        --is-search-row-height: 1.75rem;
         position: absolute;
         inset-block-start: 100%;
         inset-inline: 0;
@@ -219,6 +220,10 @@
         background: var(--is-paper);
 
         &:not(.open) { display: none; }
+    }
+
+    :is(.ts-search-group-label, .ts-search-result) {
+        line-height: calc(var(--is-search-row-height) - var(--is-space-2xs));
     }
 
     .ts-search-group-label {

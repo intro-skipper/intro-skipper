@@ -80,3 +80,30 @@ test("page teardown aborts shared reads and a remount fetches fresh listings", a
     await getShowPage("tv", "TV", 0, signal);
     assert.equal(requests.length, 2);
 });
+
+test("a failed full listing does not pass off other libraries as a complete search", async () => {
+    await getShowPage("tv", "TV", 0, signal);
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = (url, init) => new URL(url).searchParams.get("parentId") === "tv"
+        ? Response.json({ title: "TV unavailable" }, { status: 503 })
+        : originalFetch(url, init);
+
+    await assert.rejects(getAllShows(), /TV unavailable/);
+    globalThis.fetch = originalFetch;
+    assert.equal((await getAllShows()).length, 238);
+});
+
+test("a stalled request times out without poisoning the next search", async (t) => {
+    const timeout = new AbortController();
+    const timer = t.mock.method(AbortSignal, "timeout", () => timeout.signal);
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = (_, { signal }) => new Promise((_, reject) => {
+        signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+    });
+    const search = getAllShows();
+    timeout.abort(new DOMException("Listing timed out", "TimeoutError"));
+    await assert.rejects(search, /Listing timed out/);
+    timer.mock.restore();
+    globalThis.fetch = originalFetch;
+    assert.equal((await getAllShows()).length, 238);
+});

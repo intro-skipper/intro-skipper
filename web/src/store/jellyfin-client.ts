@@ -1,5 +1,4 @@
 import { getJson } from "./api.ts";
-import { isAbortError } from "../lifecycle.ts";
 import { mapWithConcurrency } from "../utils.ts";
 import type {
     JellyfinItemsResponse,
@@ -27,6 +26,7 @@ function isSupportedCollectionType(
 }
 
 const LISTING_TTL_MS = 60_000;
+const LISTING_TIMEOUT_MS = 30_000;
 export const SHOW_PAGE_SIZE = 100;
 
 type Listing<T> = { loadedAt: number; value: Promise<T> };
@@ -40,6 +40,10 @@ let librariesCache: Listing<LibraryInfo[]> | undefined;
 const showsByLibrary = new Map<string, Listing<ShowPage> & { loadingAll?: Promise<ShowPage> }>();
 let listings = new AbortController();
 
+function listingSignal(signal: AbortSignal): AbortSignal {
+    return AbortSignal.any([signal, AbortSignal.timeout(LISTING_TIMEOUT_MS)]);
+}
+
 export function clearListings(): void {
     listings.abort();
     listings = new AbortController();
@@ -52,12 +56,11 @@ export function getLibraries(): Promise<LibraryInfo[]> {
 
     const loading = getJson<JellyfinItemsResponse<JellyfinLibraryItem>>(
         "UserViews",
-        listings.signal,
+        listingSignal(listings.signal),
     ).then((result) => {
         if (!result.ok) {
             if (librariesCache?.value === loading) librariesCache = undefined;
-            console.error("Failed to load libraries", result.error);
-            return [];
+            throw new Error(result.error);
         }
         return (result.data?.Items ?? [])
             .filter((item) => item.Id && isSupportedCollectionType(item.CollectionType))
@@ -97,7 +100,7 @@ async function fetchShows(
     }
     const result = await getJson<JellyfinItemsResponse<JellyfinMediaItem>>(
         `Items?${params.toString()}`,
-        signal,
+        listingSignal(signal),
     );
     if (!result.ok) throw new Error(result.error);
     const shows = (result.data?.Items ?? [])
@@ -160,13 +163,7 @@ export async function getAllShows(): Promise<ShowItem[]> {
     const libraries = await getLibraries();
     const groups = await mapWithConcurrency(libraries, 4, async (library) => {
         signal.throwIfAborted();
-        try {
-            return (await listingFor(library.Id, library.Name, true)).shows;
-        } catch (err) {
-            if (isAbortError(err)) throw err;
-            console.error("Failed to load shows for library", library.Id, err);
-            return [];
-        }
+        return (await listingFor(library.Id, library.Name, true)).shows;
     });
     return groups.flat();
 }
