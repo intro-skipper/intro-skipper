@@ -69,7 +69,9 @@ public sealed partial class DetectionCacheService(ILogger<DetectionCacheService>
             }
 
             var expectedHash = ConfigHasher.DetectionCache(config, type, mode, cacheVariant);
-            var hashMatches = string.IsNullOrEmpty(entry.ConfigHash)
+            var hashlessAllowed = string.IsNullOrEmpty(entry.ConfigHash)
+                && !(type == CacheEntryType.Chromaprint && start <= 0);
+            var hashMatches = hashlessAllowed
                 || string.Equals(entry.ConfigHash, expectedHash, StringComparison.Ordinal)
                 || string.Equals(entry.ConfigHash, legacyConfigHash, StringComparison.Ordinal);
 

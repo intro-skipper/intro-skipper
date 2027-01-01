@@ -191,7 +191,14 @@ public sealed class TestCacheOperations
         using var scope = new CachingPluginScope();
 
         // A row at the episode's real range (start 0, end = IntroFingerprintEnd) is the hit.
-        scope.SeedRow(episode.EpisodeId, AnalysisMode.Introduction, CacheEntryType.Chromaprint, DetectionCacheService.CompressBrotli(fingerprint), 0, 600);
+        scope.SeedRow(
+            episode.EpisodeId,
+            AnalysisMode.Introduction,
+            CacheEntryType.Chromaprint,
+            DetectionCacheService.CompressBrotli(fingerprint),
+            0,
+            600,
+            ConfigHasher.DetectionCache(scope.Config, CacheEntryType.Chromaprint, AnalysisMode.Introduction, ZeroStartFingerprintVariant));
 
         var result = await scope.CreateFFmpegService().FingerprintAsync(episode, AnalysisMode.Introduction);
 
@@ -209,7 +216,14 @@ public sealed class TestCacheOperations
         };
         var fingerprint = new uint[] { 111u, 222u, 333u };
         using var scope = new CachingPluginScope();
-        scope.SeedRow(episode.EpisodeId, AnalysisMode.Introduction, CacheEntryType.Chromaprint, DetectionCacheService.CompressBrotli(fingerprint), 0, 600);
+        scope.SeedRow(
+            episode.EpisodeId,
+            AnalysisMode.Introduction,
+            CacheEntryType.Chromaprint,
+            DetectionCacheService.CompressBrotli(fingerprint),
+            0,
+            600,
+            ConfigHasher.DetectionCache(scope.Config, CacheEntryType.Chromaprint, AnalysisMode.Introduction, ZeroStartFingerprintVariant));
 
         var result = await scope.CreateFFmpegService().FingerprintAsync(episode, AnalysisMode.Recap);
 
@@ -328,6 +342,52 @@ public sealed class TestCacheOperations
         Assert.Equal(
             ConfigHasher.DetectionCache(scope.Config, CacheEntryType.Chromaprint, AnalysisMode.Introduction, ZeroStartFingerprintVariant),
             row.ConfigHash);
+    }
+
+    /// <summary>
+    /// Hashless Chromaprint rows written before config hashing existed also used <c>-ss 0</c>, so
+    /// a from-start read must miss and recompute them while a later Credits range keeps its row.
+    /// </summary>
+    [Fact]
+    public async Task CachedFingerprint_RejectsHashlessFromStartRowAndKeepsHashlessCreditsRow()
+    {
+        var introEpisode = new QueuedEpisode
+        {
+            EpisodeId = Guid.NewGuid(),
+            Path = "episode.mkv",
+            IntroFingerprintEnd = 600,
+        };
+        var creditsEpisode = CreditsEpisode();
+        uint[] stale = [111u, 222u, 333u, 444u];
+        uint[] fresh = [0x11, 0x22, 0x33, 0x44];
+        using var scope = new CachingPluginScope();
+        using var ffmpeg = new FakeFfmpegScript(string.Empty, [0x11, 0, 0, 0, 0x22, 0, 0, 0, 0x33, 0, 0, 0, 0x44, 0, 0, 0]);
+        scope.SeedRow(
+            introEpisode.EpisodeId,
+            AnalysisMode.Introduction,
+            CacheEntryType.Chromaprint,
+            DetectionCacheService.CompressBrotli(stale),
+            0,
+            600,
+            string.Empty);
+        scope.SeedRow(
+            creditsEpisode.EpisodeId,
+            AnalysisMode.Credits,
+            CacheEntryType.Chromaprint,
+            DetectionCacheService.CompressBrotli(stale),
+            1560,
+            1800,
+            string.Empty);
+
+        var service = scope.CreateFFmpegService();
+        Assert.Equal(fresh, await service.FingerprintAsync(introEpisode, AnalysisMode.Introduction));
+        Assert.Equal(stale, await service.FingerprintAsync(creditsEpisode, AnalysisMode.Credits));
+
+        var introRow = scope.CacheDatabase.FindEntry(introEpisode.EpisodeId, AnalysisMode.Introduction, CacheEntryType.Chromaprint, 0, 600);
+        Assert.NotNull(introRow);
+        Assert.Equal(
+            ConfigHasher.DetectionCache(scope.Config, CacheEntryType.Chromaprint, AnalysisMode.Introduction, ZeroStartFingerprintVariant),
+            introRow.ConfigHash);
     }
 
     /// <summary>
@@ -1487,7 +1547,7 @@ public sealed class TestCacheOperations
         }
         else
         {
-            Assert.DoesNotContain("-ss ", run, StringComparison.Ordinal);
+            Assert.DoesNotMatch(@"(?:^|\s)-ss(?:\s|=|$)", run);
         }
     }
 
