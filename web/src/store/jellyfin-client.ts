@@ -58,10 +58,7 @@ export function getLibraries(): Promise<LibraryInfo[]> {
         "UserViews",
         listingSignal(listings.signal),
     ).then((result) => {
-        if (!result.ok) {
-            if (librariesCache?.value === loading) librariesCache = undefined;
-            throw new Error(result.error);
-        }
+        if (!result.ok) throw new Error(result.error);
         return (result.data?.Items ?? [])
             .filter((item) => item.Id && isSupportedCollectionType(item.CollectionType))
             .map((item) => ({
@@ -71,6 +68,9 @@ export function getLibraries(): Promise<LibraryInfo[]> {
             }));
     });
     librariesCache = { loadedAt: Date.now(), value: loading };
+    loading.catch(() => {
+        if (librariesCache?.value === loading) librariesCache = undefined;
+    });
     return loading;
 }
 

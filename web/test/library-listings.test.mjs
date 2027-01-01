@@ -93,6 +93,25 @@ test("a failed full listing does not pass off other libraries as a complete sear
     assert.equal((await getAllShows()).length, 238);
 });
 
+test("a timed-out read fails even when the browser reports it as an abort", async (t) => {
+    const timeout = new AbortController();
+    const timer = t.mock.method(AbortSignal, "timeout", () => timeout.signal);
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = (_, { signal }) => new Promise((_, reject) => {
+        signal.addEventListener("abort", () => {
+            // Firefox and WebKit reject a timed-out fetch with an AbortError.
+            reject(new DOMException("The operation was aborted.", "AbortError"));
+        }, { once: true });
+    });
+    const search = getAllShows();
+    timeout.abort(new DOMException("The operation timed out.", "TimeoutError"));
+    await assert.rejects(search, /The operation timed out/);
+    timer.mock.restore();
+    globalThis.fetch = originalFetch;
+    assert.equal((await getAllShows()).length, 238);
+    assert.equal(requests.length, 2);
+});
+
 test("a stalled request times out without poisoning the next search", async (t) => {
     const timeout = new AbortController();
     const timer = t.mock.method(AbortSignal, "timeout", () => timeout.signal);
