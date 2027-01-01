@@ -44,6 +44,7 @@ public sealed class TestConfigHasher
         nameof(PluginConfiguration.MaxParallelism),
         nameof(PluginConfiguration.ProcessThreads),
         nameof(PluginConfiguration.ScanTimeoutSeconds),
+        nameof(PluginConfiguration.AnalysisBudgetMinutes),
         nameof(PluginConfiguration.ProcessPriority),
         nameof(PluginConfiguration.UseHardwareDecoding),
         nameof(PluginConfiguration.UseFileTransformationPlugin),

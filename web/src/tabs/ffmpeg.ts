@@ -13,6 +13,7 @@ export const ffmpegTab: Tab = {
             form.field("ProcessThreads"),
             form.field("UseHardwareDecoding"),
             form.field("ScanTimeoutSeconds"),
+            form.field("AnalysisBudgetMinutes"),
             form.field("CacheCompressionLevel"),
         );
     },

@@ -681,6 +681,14 @@ public class PluginConfiguration : BasePluginConfiguration
     public int ScanTimeoutSeconds { get; set; } = 300;
 
     /// <summary>
+    /// Gets or sets the wall-clock time, in minutes, one automatic analysis slice may run before
+    /// yielding between seasons. The scheduler retains the request and resumes it fairly after
+    /// manual scans and due changed-item work. Manual scans and changed-item passes are not limited.
+    /// Zero disables the limit. This affects scheduling only, not detection output.
+    /// </summary>
+    public int AnalysisBudgetMinutes { get; set; }
+
+    /// <summary>
     /// Gets or sets the relative priority for analysis ffmpeg processes.
     /// </summary>
     public ProcessPriorityClass ProcessPriority { get; set; } = ProcessPriorityClass.BelowNormal;
