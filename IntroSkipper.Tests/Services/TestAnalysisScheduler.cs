@@ -5,6 +5,7 @@
 namespace IntroSkipper.Tests;
 
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
@@ -373,6 +374,260 @@ public sealed class TestAnalysisScheduler
     }
 
     [Fact]
+    public async Task LibraryPass_YieldsBetweenSeasonsForAManualScan_AndResumesRemainingSeasons()
+    {
+        await using var h = await QueueHarness.StartAsync();
+        Plugin.Instance!.Configuration.MaxParallelism = 1;
+        Plugin.Instance.Configuration.UseEmbeddedChaptersForAnalysis = true;
+        var season2Id = Guid.NewGuid();
+        var episode2Id = Guid.NewGuid();
+        var season3Id = Guid.NewGuid();
+        var episode3Id = Guid.NewGuid();
+        h.Items.AddRange(JellyfinItems.WithParents(
+            JellyfinItems.Episode(episode2Id, h.SeriesId, season2Id, path: h.MediaPath, seasonNumber: 2, episodeNumber: 1),
+            JellyfinItems.Episode(episode3Id, h.SeriesId, season3Id, path: h.MediaPath, seasonNumber: 3, episodeNumber: 1)));
+
+        Task? manualScan = null;
+        var probeCount = new ConcurrentDictionary<Guid, int>();
+        h.Ffmpeg.OnEpisodeProbe = (episode, _) =>
+        {
+            var label = episode.EpisodeId == h.EpisodeId ? "ep1" : episode.EpisodeId == episode2Id ? "ep2" : "ep3";
+            h.Record($"probe:{label}");
+            probeCount.AddOrUpdate(episode.EpisodeId, 1, (_, count) => count + 1);
+            if (episode.EpisodeId == h.EpisodeId && manualScan is null)
+            {
+                manualScan = h.Queue.ScanAsync(season3Id);
+            }
+
+            return Task.CompletedTask;
+        };
+
+        var progress = new RecordingProgress();
+        var library = h.Queue.RunLibraryAsync(progress, CancellationToken.None);
+        await library.WaitAsync(Timeout);
+        Assert.NotNull(manualScan);
+        await manualScan.WaitAsync(Timeout);
+
+        List<string> events = [.. h.Events];
+        var ep1Index = events.IndexOf("probe:ep1");
+        var eraseIndex = events.IndexOf("erase");
+        var ep2Index = events.IndexOf("probe:ep2");
+        Assert.True(ep1Index >= 0 && eraseIndex > ep1Index && ep2Index > eraseIndex, string.Join(", ", events));
+        Assert.Equal(1, probeCount[h.EpisodeId]);
+        Assert.Equal(1, probeCount[episode2Id]);
+        Assert.Equal(0, progress.Values[0]);
+        Assert.Single(progress.Values, value => value == 100);
+        Assert.Equal(100, progress.Values[^1]);
+        Assert.True(await h.IsAnalyzedAsync(h.SeasonId, h.EpisodeId));
+        Assert.True(await h.IsAnalyzedAsync(season2Id, episode2Id));
+        Assert.True(await h.IsAnalyzedAsync(season3Id, episode3Id));
+    }
+
+    [Fact]
+    public async Task LibraryPass_YieldsBetweenSeasonsForDueChangedItems_AndResumesRemainingSeasons()
+    {
+        await using var h = await QueueHarness.StartAsync();
+        Plugin.Instance!.Configuration.MaxParallelism = 1;
+        Plugin.Instance.Configuration.UseEmbeddedChaptersForAnalysis = true;
+        var season2Id = Guid.NewGuid();
+        var episode2Id = Guid.NewGuid();
+        var changedSeriesId = Guid.NewGuid();
+        var changedSeasonId = Guid.NewGuid();
+        var changedEpisodeId = Guid.NewGuid();
+        h.Items.AddRange(JellyfinItems.WithParents(
+            JellyfinItems.Episode(episode2Id, h.SeriesId, season2Id, path: h.MediaPath, seasonNumber: 2, episodeNumber: 1),
+            JellyfinItems.Episode(changedEpisodeId, changedSeriesId, changedSeasonId, path: h.MediaPath, seasonNumber: 1, episodeNumber: 1)));
+
+        Task? changed = null;
+        h.Ffmpeg.OnEpisodeProbe = (episode, _) =>
+        {
+            var label = episode.EpisodeId == h.EpisodeId ? "ep1"
+                : episode.EpisodeId == episode2Id ? "ep2"
+                : "changed";
+            h.Record($"probe:{label}");
+            if (episode.EpisodeId == h.EpisodeId && changed is null)
+            {
+                changed = h.Queue.ItemChangedAsync(changedEpisodeId);
+                h.Time.Advance(AnalysisScheduler.QuietPeriod);
+            }
+
+            return Task.CompletedTask;
+        };
+
+        var library = h.Queue.RunLibraryAsync(new RecordingProgress(), CancellationToken.None);
+        await library.WaitAsync(Timeout);
+        Assert.NotNull(changed);
+        await changed.WaitAsync(Timeout);
+
+        List<string> events = [.. h.Events];
+        var ep1Index = events.IndexOf("probe:ep1");
+        var changedIndex = events.IndexOf("probe:changed");
+        var ep2Index = events.IndexOf("probe:ep2");
+        Assert.True(ep1Index >= 0 && changedIndex > ep1Index && ep2Index > changedIndex, string.Join(", ", events));
+        Assert.True(await h.IsAnalyzedAsync(h.SeasonId, h.EpisodeId));
+        Assert.True(await h.IsAnalyzedAsync(season2Id, episode2Id));
+        Assert.True(await h.IsAnalyzedAsync(changedSeasonId, changedEpisodeId));
+    }
+
+    [Fact]
+    public async Task LibraryPass_PreservesParallelismWhenYielding_AndDoesNotSkipOrRepeatInFlightSeasons()
+    {
+        await using var h = await QueueHarness.StartAsync();
+        Plugin.Instance!.Configuration.MaxParallelism = 2;
+        Plugin.Instance.Configuration.UseEmbeddedChaptersForAnalysis = true;
+        var season2Id = Guid.NewGuid();
+        var episode2Id = Guid.NewGuid();
+        var season3Id = Guid.NewGuid();
+        var episode3Id = Guid.NewGuid();
+        var series2Id = Guid.NewGuid();
+        var season4Id = Guid.NewGuid();
+        var episode4Id = Guid.NewGuid();
+        h.Items.AddRange(JellyfinItems.WithParents(
+            JellyfinItems.Episode(episode2Id, h.SeriesId, season2Id, path: h.MediaPath, seasonNumber: 2, episodeNumber: 1),
+            JellyfinItems.Episode(episode3Id, h.SeriesId, season3Id, path: h.MediaPath, seasonNumber: 3, episodeNumber: 1),
+            JellyfinItems.Episode(episode4Id, series2Id, season4Id, path: h.MediaPath, seasonNumber: 1, episodeNumber: 1)));
+
+        var enteredCount = 0;
+        var bothInFlight = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseInFlight = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var probeCount = new ConcurrentDictionary<Guid, int>();
+        var progress = new RecordingProgress();
+
+        h.Ffmpeg.OnEpisodeProbe = async (episode, ct) =>
+        {
+            var label = episode.EpisodeId == h.EpisodeId ? "ep1"
+                : episode.EpisodeId == episode2Id ? "ep2"
+                : episode.EpisodeId == episode3Id ? "ep3"
+                : "ep4";
+            h.Record($"probe:{label}");
+            var seen = probeCount.AddOrUpdate(episode.EpisodeId, 1, (_, count) => count + 1);
+            if (seen == 1 && (episode.EpisodeId == h.EpisodeId || episode.EpisodeId == episode2Id))
+            {
+                if (Interlocked.Increment(ref enteredCount) == 2)
+                {
+                    bothInFlight.TrySetResult();
+                }
+
+                await releaseInFlight.Task.WaitAsync(ct);
+            }
+        };
+
+        var library = h.Queue.RunLibraryAsync(progress, CancellationToken.None);
+        await bothInFlight.Task.WaitAsync(Timeout);
+
+        // Both seasons 1 and 2 are executing concurrently inside a 3-season owner; progress must still be 0.
+        Assert.Equal([0], progress.Values);
+        var manualScan = h.Queue.ScanAsync(h.SeasonId);
+        releaseInFlight.SetResult();
+
+        await Task.WhenAll(library, manualScan).WaitAsync(Timeout);
+
+        List<string> events = [.. h.Events];
+        var eraseIndex = events.IndexOf("erase");
+        var ep3Index = events.IndexOf("probe:ep3");
+        var ep4Index = events.IndexOf("probe:ep4");
+        Assert.True(eraseIndex >= 0 && ep3Index > eraseIndex && ep4Index > eraseIndex, string.Join(", ", events));
+        // ep1 runs once in slice 1 and once in the manual scan; ep2, ep3, and ep4 run exactly once each.
+        Assert.Equal(2, probeCount[h.EpisodeId]);
+        Assert.Equal(1, probeCount[episode2Id]);
+        Assert.Equal(1, probeCount[episode3Id]);
+        Assert.Equal(1, probeCount[episode4Id]);
+        Assert.Equal(100, progress.Values[^1]);
+        for (var i = 1; i < progress.Values.Count; i++)
+        {
+            Assert.True(progress.Values[i] > progress.Values[i - 1], $"Progress did not strictly increase: {string.Join(", ", progress.Values)}");
+        }
+    }
+
+    [Fact]
+    public async Task LibraryPass_StoppedWhileYielded_CancelsWithRequestedToken()
+    {
+        await using var h = await QueueHarness.StartAsync();
+        Plugin.Instance!.Configuration.MaxParallelism = 1;
+        Plugin.Instance.Configuration.UseEmbeddedChaptersForAnalysis = true;
+        var season2Id = Guid.NewGuid();
+        var episode2Id = Guid.NewGuid();
+        h.Items.AddRange(JellyfinItems.WithParents(
+            JellyfinItems.Episode(episode2Id, h.SeriesId, season2Id, path: h.MediaPath, seasonNumber: 2, episodeNumber: 1)));
+
+        var eraseEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var eraseGate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        h.Eraser.OnErase = async _ =>
+        {
+            eraseEntered.TrySetResult();
+            await eraseGate.Task;
+        };
+        Task? scan = null;
+        h.Ffmpeg.OnEpisodeProbe = (episode, _) =>
+        {
+            if (episode.EpisodeId == h.EpisodeId && scan is null)
+            {
+                scan = h.Queue.ScanAsync(season2Id);
+            }
+
+            return Task.CompletedTask;
+        };
+
+        var library = h.Queue.RunLibraryAsync(new RecordingProgress(), CancellationToken.None);
+        await eraseEntered.Task.WaitAsync(Timeout);
+
+        var stopTask = h.Queue.StopAsync(CancellationToken.None);
+        var canceled = await Assert.ThrowsAnyAsync<OperationCanceledException>(() => library.WaitAsync(Timeout));
+        Assert.True(canceled.CancellationToken.IsCancellationRequested);
+        Assert.False(h.Queue.Status.LibraryPending);
+
+        eraseGate.SetResult();
+        await stopTask.WaitAsync(Timeout);
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => scan!.WaitAsync(Timeout));
+    }
+
+    [Fact]
+    public async Task LibraryPass_CancelledWhileYielded_CancelsAtOnceWithoutStoppingTheRunningPass()
+    {
+        await using var h = await QueueHarness.StartAsync();
+        Plugin.Instance!.Configuration.MaxParallelism = 1;
+        Plugin.Instance.Configuration.UseEmbeddedChaptersForAnalysis = true;
+        var season2Id = Guid.NewGuid();
+        var episode2Id = Guid.NewGuid();
+        h.Items.AddRange(JellyfinItems.WithParents(
+            JellyfinItems.Episode(episode2Id, h.SeriesId, season2Id, path: h.MediaPath, seasonNumber: 2, episodeNumber: 1)));
+
+        var eraseEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var eraseGate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        h.Eraser.OnErase = async _ =>
+        {
+            eraseEntered.TrySetResult();
+            await eraseGate.Task;
+        };
+        Task? scan = null;
+        h.Ffmpeg.OnEpisodeProbe = (episode, _) =>
+        {
+            if (episode.EpisodeId == h.EpisodeId && scan is null)
+            {
+                scan = h.Queue.ScanAsync(season2Id);
+            }
+
+            return Task.CompletedTask;
+        };
+
+        using var cancellation = new CancellationTokenSource();
+        var library = h.Queue.RunLibraryAsync(new RecordingProgress(), cancellation.Token);
+        await eraseEntered.Task.WaitAsync(Timeout);
+
+        await cancellation.CancelAsync();
+        var canceled = await Assert.ThrowsAnyAsync<OperationCanceledException>(() => library.WaitAsync(Timeout));
+        Assert.Equal(cancellation.Token, canceled.CancellationToken);
+        Assert.False(h.Queue.Status.LibraryPending);
+        Assert.False(scan!.IsCompleted);
+
+        var restarted = h.Queue.RunLibraryAsync(new RecordingProgress(), CancellationToken.None);
+        eraseGate.SetResult();
+        await Task.WhenAll(scan, restarted).WaitAsync(Timeout);
+        Assert.True(await h.IsAnalyzedAsync(h.SeasonId, h.EpisodeId));
+        Assert.True(await h.IsAnalyzedAsync(season2Id, episode2Id));
+    }
+
+    [Fact]
     public async Task RepeatedRequests_MergeAndCompleteTogether()
     {
         await using var h = await QueueHarness.StartAsync(gated: true);
@@ -505,6 +760,20 @@ public sealed class TestAnalysisScheduler
 
         public TaskCompletionSource Gate { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
+        public Func<QueuedEpisode, CancellationToken, Task>? OnEpisodeProbe { get; set; }
+
+        public override async Task<ChapterInfo[]?> GetEmbeddedChaptersAsync(QueuedEpisode episode, CancellationToken cancellationToken = default)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (OnEpisodeProbe is { } onEpisodeProbe)
+            {
+                await onEpisodeProbe(episode, cancellationToken);
+                return [];
+            }
+
+            return await base.GetEmbeddedChaptersAsync(episode, cancellationToken);
+        }
+
         public override async Task<(bool Valid, FFmpegCheckResult Result)> CheckFFmpegVersionWithResultAsync(CancellationToken cancellationToken = default)
         {
             var result = await base.CheckFFmpegVersionWithResultAsync(cancellationToken);
@@ -630,9 +899,12 @@ public sealed class TestAnalysisScheduler
             }
         }
 
-        public async Task<bool> IsAnalyzedAsync(Guid episodeId)
+        public Task<bool> IsAnalyzedAsync(Guid episodeId)
+            => IsAnalyzedAsync(SeasonId, episodeId);
+
+        public async Task<bool> IsAnalyzedAsync(Guid seasonId, Guid episodeId)
         {
-            var snapshot = await Segments.Database.GetSeasonQueueSnapshotAsync(SeasonId, [episodeId]);
+            var snapshot = await Segments.Database.GetSeasonQueueSnapshotAsync(seasonId, [episodeId]);
             return snapshot.AnalysisRecords.ContainsKey((episodeId, AnalysisMode.Introduction));
         }
 

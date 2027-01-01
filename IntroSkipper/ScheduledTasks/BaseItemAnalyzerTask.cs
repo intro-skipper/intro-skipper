@@ -63,7 +63,7 @@ public partial class BaseItemAnalyzerTask(
     /// contain, the given items. A season or series that fails is logged and skipped. A
     /// scoped pass throws those failures once its other seasons have run.
     /// </summary>
-    /// <param name="progress">Progress reporter, advanced as each series or movie is reached.</param>
+    /// <param name="progress">Progress reporter, advanced as each series or movie completes.</param>
     /// <param name="cancellationToken">Cancellation token.</param>
     /// <param name="itemIds">Ids of the seasons, movies or episodes to analyze, or <see langword="null"/> for the whole library.</param>
     /// <param name="manualScan">Whether a manual scan requested the pass, which analyzes Season 0 even while <see cref="PluginConfiguration.AnalyzeSeasonZero"/> is off.</param>
@@ -77,34 +77,102 @@ public partial class BaseItemAnalyzerTask(
         bool manualScan = false,
         (bool Valid, FFmpegCheckResult Result)? precheckedFfmpegCheck = null)
     {
-        if (itemIds?.Count == 0)
-        {
-            progress.Report(100);
-            return;
-        }
+        _ = await AnalyzeItemsSliceAsync(progress, cancellationToken, itemIds, manualScan, precheckedFfmpegCheck).ConfigureAwait(false);
+    }
 
-        var (modes, ffmpegCheck) = await StartRunAsync(precheckedFfmpegCheck, cancellationToken).ConfigureAwait(false);
-
-        if (!ffmpegCheck.Valid && ffmpegCheck.Result.IsInconclusive)
-        {
-            LogFFmpegCheckInconclusive(_logger, ffmpegCheck.Result.Status);
-            throw new FFmpegCapabilityCheckInconclusiveException(ffmpegCheck.Result.Status);
-        }
-
-        // A scoped run resolves only the series and movies owning the requested items. A
-        // full run resolves every series and movie.
+    /// <summary>
+    /// Analyzes every season of every enabled library, or only the scoped items, stopping
+    /// before starting new seasons once <paramref name="shouldYield"/> returns <see langword="true"/>
+    /// after at least one season in this slice has started.
+    /// </summary>
+    /// <param name="progress">Progress reporter, advanced as each owner completes; 100 is reported only when the slice completes without yielding.</param>
+    /// <param name="cancellationToken">Cancellation token.</param>
+    /// <param name="itemIds">Ids of the seasons, movies or episodes to analyze, or <see langword="null"/> for the whole library.</param>
+    /// <param name="manualScan">Whether a manual scan requested the pass.</param>
+    /// <param name="precheckedFfmpegCheck">The capability result already checked before erasing existing analysis.</param>
+    /// <param name="shouldYield">Optional predicate checked before starting each additional season.</param>
+    /// <param name="session">Optional state shared across slices of one request so modes, FFmpeg capability, owners, progress, and completed work stay consistent across yields.</param>
+    /// <returns><see langword="true"/> if all work in scope finished; <see langword="false"/> if the slice yielded early.</returns>
+    /// <exception cref="AggregateException">A scoped pass could not analyze a season or resolve a series.</exception>
+    internal async Task<bool> AnalyzeItemsSliceAsync(
+        IProgress<double> progress,
+        CancellationToken cancellationToken,
+        IReadOnlyCollection<Guid>? itemIds = null,
+        bool manualScan = false,
+        (bool Valid, FFmpegCheckResult Result)? precheckedFfmpegCheck = null,
+        Func<bool>? shouldYield = null,
+        LibrarySliceSession? session = null)
+    {
+        var reporter = session?.Progress ?? (progress as MonotonicProgress ?? new MonotonicProgress(progress));
         var scope = itemIds?.ToHashSet();
-        if (scope is null)
+        IReadOnlyList<AnalysisMode> modes;
+        (bool Valid, FFmpegCheckResult Result) ffmpegCheck;
+        IReadOnlyList<BaseItem> owners;
+
+        if (session is { Owners: not null })
         {
-            WarningManager.ResetFingerprintFailures();
+            modes = session.Modes!;
+            ffmpegCheck = session.FfmpegCheck!.Value;
+            owners = session.Owners;
+        }
+        else
+        {
+            if (itemIds?.Count == 0)
+            {
+                reporter.Report(100);
+                return true;
+            }
+
+            (modes, ffmpegCheck) = await StartRunAsync(precheckedFfmpegCheck, cancellationToken).ConfigureAwait(false);
+
+            if (!ffmpegCheck.Valid && ffmpegCheck.Result.IsInconclusive)
+            {
+                LogFFmpegCheckInconclusive(_logger, ffmpegCheck.Result.Status);
+                throw new FFmpegCapabilityCheckInconclusiveException(ffmpegCheck.Result.Status);
+            }
+
+            // A scoped run resolves only the series and movies owning the requested items. A
+            // full run resolves every series and movie.
+            if (scope is null)
+            {
+                WarningManager.ResetFingerprintFailures();
+            }
+
+            owners = scope is null ? _seasonResolver.EnumerateLibrary(out _) : _seasonResolver.OwnersOf(scope);
+            if (owners.Count == 0 && scope is null)
+            {
+                LogNoLibrariesSelected(_logger);
+                return true;
+            }
+
+            if (session is not null)
+            {
+                session.Modes = modes;
+                session.FfmpegCheck = ffmpegCheck;
+                session.Owners = owners;
+            }
         }
 
-        var owners = scope is null ? _seasonResolver.EnumerateLibrary(out _) : _seasonResolver.OwnersOf(scope);
-        if (owners.Count == 0 && scope is null)
+        var attempted = session?.AttemptedSeasons ?? new ConcurrentDictionary<Guid, byte>();
+        var completed = session?.CompletedOwners ?? new ConcurrentDictionary<Guid, byte>();
+
+        void ReportOwnerProgress()
         {
-            LogNoLibrariesSelected(_logger);
-            return;
+            if (owners.Count > 0)
+            {
+                reporter.Report(Math.Min(99.0, 100.0 * completed.Count / owners.Count));
+            }
         }
+
+        void MarkOwnerCompleted(Guid ownerId)
+        {
+            if (completed.TryAdd(ownerId, 0))
+            {
+                ReportOwnerProgress();
+            }
+        }
+
+        ReportOwnerProgress();
 
         var options = new ParallelOptions
         {
@@ -115,19 +183,31 @@ public partial class BaseItemAnalyzerTask(
         // A scoped pass collects the seasons and series it could not analyze and throws
         // once the rest have run, so a manual scan of a broken season reports as failed.
         var failures = scope is null ? null : new ConcurrentQueue<Exception>();
+        var state = new SliceState();
 
         // The seasons stream out of the owners one series at a time as the parallel slots
         // free up. A series' episodes are in memory only while its seasons run, and the
         // slots share the seasons of one large series.
         await Parallel.ForEachAsync(
-            SeasonsInScope(owners, scope, failures, progress),
+            SeasonsInScope(owners, scope, failures, shouldYield, attempted, completed, MarkOwnerCompleted, state),
             options,
-            (season, ct) => new ValueTask(TryAnalyzeSeasonAsync(season, modes, ffmpegCheck.Valid, manualScan, failures, ct))).ConfigureAwait(false);
-        progress.Report(100);
+            async (item, ct) =>
+            {
+                await TryAnalyzeSeasonAsync(item.Season, modes, ffmpegCheck.Valid, manualScan, failures, ct).ConfigureAwait(false);
+                attempted.TryAdd(item.Season.Key, 0);
+                item.Tracker.SeasonCompleted();
+            }).ConfigureAwait(false);
         if (failures is { IsEmpty: false })
         {
             throw new AggregateException(failures);
         }
+
+        if (!state.YieldedToQueue)
+        {
+            reporter.Report(100);
+        }
+
+        return !state.YieldedToQueue;
     }
 
     // A season that throws is logged and skipped so the pass goes on to the others: a
@@ -153,32 +233,80 @@ public partial class BaseItemAnalyzerTask(
         }
     }
 
-    // Resolves the owners in order, yielding the seasons in scope: every season, or those
-    // keyed by or holding a requested item. An owner that fails to resolve is skipped and,
-    // when failures is given, recorded there. Progress counts the owners reached.
-    private IEnumerable<ResolvedSeason> SeasonsInScope(IReadOnlyList<BaseItem> owners, HashSet<Guid>? scope, ConcurrentQueue<Exception>? failures, IProgress<double> progress)
+    // Resolves the owners in order, yielding the seasons in scope that have not already been
+    // attempted by an earlier slice. An owner that fails to resolve is skipped, marked
+    // completed so a resumed slice does not retry it, and recorded in failures when given.
+    // Stops yielding new seasons once shouldYield returns true after at least one season has
+    // been yielded, leaving in-flight parallel seasons to finish and record themselves.
+    private IEnumerable<(ResolvedSeason Season, OwnerTracker Tracker)> SeasonsInScope(
+        IReadOnlyList<BaseItem> owners,
+        HashSet<Guid>? scope,
+        ConcurrentQueue<Exception>? failures,
+        Func<bool>? shouldYield,
+        ConcurrentDictionary<Guid, byte> attempted,
+        ConcurrentDictionary<Guid, byte> completed,
+        Action<Guid> markOwnerCompleted,
+        SliceState state)
     {
-        var yielded = 0;
-        for (var i = 0; i < owners.Count; i++)
+        var seasonsYielded = 0;
+
+        bool ShouldStop()
         {
-            progress.Report(100.0 * i / owners.Count);
-            if (!_seasonResolver.TryResolve(owners[i], includeExcluded: false, out var seasons))
+            if (seasonsYielded > 0 && shouldYield is not null && shouldYield())
             {
-                failures?.Enqueue(new InvalidOperationException($"Could not resolve {owners[i].Name} ({owners[i].Id})"));
+                state.YieldedToQueue = true;
+                return true;
+            }
+
+            return false;
+        }
+
+        foreach (var owner in owners)
+        {
+            if (completed.ContainsKey(owner.Id))
+            {
                 continue;
             }
 
-            foreach (var season in seasons)
+            if (ShouldStop())
             {
-                if (scope is null || scope.Contains(season.Key) || season.Episodes.Any(episode => scope.Contains(episode.EpisodeId)))
-                {
-                    yielded++;
-                    yield return season;
-                }
+                yield break;
             }
+
+            if (!_seasonResolver.TryResolve(owner, includeExcluded: false, out var seasons))
+            {
+                failures?.Enqueue(new InvalidOperationException($"Could not resolve {owner.Name} ({owner.Id})"));
+                markOwnerCompleted(owner.Id);
+                continue;
+            }
+
+            List<ResolvedSeason> pending =
+            [
+                .. seasons.Where(season => !attempted.ContainsKey(season.Key)
+                    && (scope is null || scope.Contains(season.Key) || season.Episodes.Any(episode => scope.Contains(episode.EpisodeId)))),
+            ];
+            if (pending.Count == 0)
+            {
+                markOwnerCompleted(owner.Id);
+                continue;
+            }
+
+            var tracker = new OwnerTracker(owner.Id, pending.Count, markOwnerCompleted);
+            foreach (var season in pending)
+            {
+                if (ShouldStop())
+                {
+                    yield break;
+                }
+
+                seasonsYielded++;
+                yield return (season, tracker);
+            }
+
+            tracker.MarkEnumerated();
         }
 
-        if (scope is not null && yielded == 0)
+        if (scope is not null && seasonsYielded == 0)
         {
             LogNothingInScope(_logger, scope.Count);
         }
@@ -1249,4 +1377,72 @@ public partial class BaseItemAnalyzerTask(
 
     [LoggerMessage(Level = LogLevel.Information, Message = "[Mode: {Mode}] Skipping {Name} season {Season}: analyzer action is set to None")]
     private static partial void LogSkippingNoneAction(ILogger logger, AnalysisMode mode, string name, int season);
+
+    /// <summary>
+    /// State carried across slices of a single library pass so modes, the FFmpeg capability
+    /// verdict, the owner snapshot, progress, and completed work remain consistent after yields.
+    /// </summary>
+    internal sealed class LibrarySliceSession(IProgress<double> progress)
+    {
+        internal MonotonicProgress Progress { get; } = progress as MonotonicProgress ?? new MonotonicProgress(progress);
+
+        internal ConcurrentDictionary<Guid, byte> AttemptedSeasons { get; } = new();
+
+        internal ConcurrentDictionary<Guid, byte> CompletedOwners { get; } = new();
+
+        internal IReadOnlyList<AnalysisMode>? Modes { get; set; }
+
+        internal (bool Valid, FFmpegCheckResult Result)? FfmpegCheck { get; set; }
+
+        internal IReadOnlyList<BaseItem>? Owners { get; set; }
+    }
+
+    /// <summary>
+    /// Serializes progress reports and drops duplicates or regressions across concurrent
+    /// worker threads and resumed slices of a single analysis request.
+    /// </summary>
+    internal sealed class MonotonicProgress(IProgress<double> inner) : IProgress<double>
+    {
+        private readonly Lock _lock = new();
+        private double _last = double.NegativeInfinity;
+
+        /// <inheritdoc/>
+        public void Report(double value)
+        {
+            lock (_lock)
+            {
+                if (value <= _last)
+                {
+                    return;
+                }
+
+                _last = value;
+                inner.Report(value);
+            }
+        }
+    }
+
+    private sealed class SliceState
+    {
+        public bool YieldedToQueue { get; set; }
+    }
+
+    // Counts pending seasons plus the enumerator finishing the owner, so an owner interrupted
+    // by a yield is never marked complete even once its in-flight seasons finish.
+    private sealed class OwnerTracker(Guid ownerId, int pendingSeasons, Action<Guid> onCompleted)
+    {
+        private int _remaining = pendingSeasons + 1;
+
+        public void MarkEnumerated() => CompleteOne();
+
+        public void SeasonCompleted() => CompleteOne();
+
+        private void CompleteOne()
+        {
+            if (Interlocked.Decrement(ref _remaining) == 0)
+            {
+                onCompleted(ownerId);
+            }
+        }
+    }
 }

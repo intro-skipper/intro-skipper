@@ -18,6 +18,8 @@ using IntroSkipper.FFmpeg;
 using IntroSkipper.Helper;
 using IntroSkipper.Manager;
 using IntroSkipper.ScheduledTasks;
+using MediaBrowser.Controller.Entities;
+using MediaBrowser.Controller.Entities.TV;
 using MediaBrowser.Model.Entities;
 using Microsoft.Extensions.Logging.Abstractions;
 using Xunit;
@@ -1537,6 +1539,210 @@ public sealed class TestBaseItemAnalyzerTaskOrchestration
         var kept = Assert.Single(await database.GetSegmentsAsync(episodes[0].EpisodeId));
         Assert.Equal((previous.Id, PreviousHash, SegmentSource.BlackFrame), (kept.Id, kept.ConfigHash, kept.Source));
         Assert.Equal(EpisodeState.AnalysisFailed, episodes[0].GetAnalyzed(AnalysisMode.Credits));
+    }
+
+    [Fact]
+    public async Task AnalyzeItemsSliceAsync_MakesForwardProgressWhenDemandIsAlreadyPending()
+    {
+        var config = new PluginConfiguration
+        {
+            ScanIntroduction = true,
+            ScanCredits = false,
+            ScanRecap = false,
+            ScanPreview = false,
+            ScanCommercial = false,
+            MaxParallelism = 1,
+        };
+        using var scope = EntrypointTestHelpers.CreatePluginScope(config, []);
+        var mediaPath = DatabaseTestHelpers.CreateTempDbPath(Guid.NewGuid().ToString("N") + ".mkv");
+        await File.WriteAllTextAsync(mediaPath, string.Empty);
+        try
+        {
+            var seriesId = Guid.NewGuid();
+            var season1Id = Guid.NewGuid();
+            var season2Id = Guid.NewGuid();
+            var items = JellyfinItems.WithParents(
+                JellyfinItems.Episode(Guid.NewGuid(), seriesId, season1Id, path: mediaPath, seasonNumber: 1, episodeNumber: 1),
+                JellyfinItems.Episode(Guid.NewGuid(), seriesId, season2Id, path: mediaPath, seasonNumber: 2, episodeNumber: 1));
+            var libraryManager = EntrypointTestHelpers.FakeLibraryManager.Create([JellyfinItems.Folder("Shows")], items);
+            EntrypointTestHelpers.SetPrivateField(Plugin.Instance!, "_libraryManager", libraryManager);
+            var ffmpeg = new StubFFmpegService { VersionCheck = () => false };
+            var analyzer = new BaseItemAnalyzerTask(
+                NullLoggerFactory.Instance,
+                EntrypointTestHelpers.CreateSeasonResolver(libraryManager),
+                ffmpeg,
+                DatabaseTestHelpers.CreateTempCacheService(),
+                cacheDatabase: null!,
+                DatabaseTestHelpers.CreateTempSegmentDatabase());
+            var progress = new RecordingProgress();
+            var session = new BaseItemAnalyzerTask.LibrarySliceSession(progress);
+
+            // Even with constant demand, each slice runs at least one season.
+            Assert.False(await analyzer.AnalyzeItemsSliceAsync(progress, CancellationToken.None, shouldYield: () => true, session: session));
+            Assert.Single(session.AttemptedSeasons);
+            Assert.DoesNotContain(100, progress.Values);
+
+            // Slice 2 runs the final remaining season and completes.
+            Assert.True(await analyzer.AnalyzeItemsSliceAsync(progress, CancellationToken.None, shouldYield: () => true, session: session));
+            Assert.Equal(2, session.AttemptedSeasons.Count);
+            Assert.Equal(100, progress.Values[^1]);
+        }
+        finally
+        {
+            File.Delete(mediaPath);
+        }
+    }
+
+    [Fact]
+    public async Task AnalyzeItemsSliceAsync_ReportsZeroInitially_AndSkipsUnresolvableOwnerOnResume()
+    {
+        var config = new PluginConfiguration
+        {
+            ScanIntroduction = true,
+            ScanCredits = false,
+            ScanRecap = false,
+            ScanPreview = false,
+            ScanCommercial = false,
+            MaxParallelism = 1,
+        };
+        using var scope = EntrypointTestHelpers.CreatePluginScope(config, []);
+        var mediaPath = DatabaseTestHelpers.CreateTempDbPath(Guid.NewGuid().ToString("N") + ".mkv");
+        await File.WriteAllTextAsync(mediaPath, string.Empty);
+        try
+        {
+            var failingSeriesId = Guid.NewGuid();
+            var series1Id = Guid.NewGuid();
+            var series2Id = Guid.NewGuid();
+            var items = JellyfinItems.WithParents(
+                JellyfinItems.Episode(Guid.NewGuid(), failingSeriesId, Guid.NewGuid(), path: mediaPath, seasonNumber: 1, episodeNumber: 1),
+                JellyfinItems.Episode(Guid.NewGuid(), series1Id, Guid.NewGuid(), path: mediaPath, seasonNumber: 1, episodeNumber: 1),
+                JellyfinItems.Episode(Guid.NewGuid(), series2Id, Guid.NewGuid(), path: mediaPath, seasonNumber: 1, episodeNumber: 1));
+            List<VirtualFolderInfo> folders = [JellyfinItems.Folder("Shows")];
+            var inner = EntrypointTestHelpers.FakeLibraryManager.Create(folders, items);
+            var failingQueries = 0;
+            var libraryManager = EntrypointTestHelpers.FakeLibraryManager.Create(
+                folders,
+                query =>
+                {
+                    if (query?.AncestorIds is { Length: 1 } ids && ids[0] == failingSeriesId)
+                    {
+                        Interlocked.Increment(ref failingQueries);
+                        throw new InvalidOperationException("broken series");
+                    }
+
+                    return [.. inner.GetItemList(query!, false)];
+                },
+                id => inner.GetItemById(id));
+            EntrypointTestHelpers.SetPrivateField(Plugin.Instance!, "_libraryManager", libraryManager);
+            var ffmpeg = new StubFFmpegService { VersionCheck = () => false };
+            var analyzer = new BaseItemAnalyzerTask(
+                NullLoggerFactory.Instance,
+                EntrypointTestHelpers.CreateSeasonResolver(libraryManager),
+                ffmpeg,
+                DatabaseTestHelpers.CreateTempCacheService(),
+                cacheDatabase: null!,
+                DatabaseTestHelpers.CreateTempSegmentDatabase());
+            var progress = new RecordingProgress();
+            var session = new BaseItemAnalyzerTask.LibrarySliceSession(progress);
+
+            // Slice 1 starts at 0%, skips the broken series (marking it complete), runs one valid
+            // season, then yields before the second valid season.
+            Assert.False(await analyzer.AnalyzeItemsSliceAsync(progress, CancellationToken.None, shouldYield: () => true, session: session));
+            Assert.Equal(0, progress.Values[0]);
+            Assert.DoesNotContain(100, progress.Values);
+            Assert.Contains(failingSeriesId, session.CompletedOwners.Keys);
+            Assert.Equal(1, failingQueries);
+
+            // Slice 2 skips the already-completed broken series without querying it again.
+            Assert.True(await analyzer.AnalyzeItemsSliceAsync(progress, CancellationToken.None, shouldYield: () => false, session: session));
+            Assert.Equal(1, failingQueries);
+            Assert.Equal(100, progress.Values[^1]);
+        }
+        finally
+        {
+            File.Delete(mediaPath);
+        }
+    }
+
+    [Fact]
+    public async Task AnalyzeItemsSliceAsync_ResumedSlice_ReusesSessionModesFfmpegCheckAndOwners_AndPreservesFingerprintWarnings()
+    {
+        WarningManager.ResetFingerprintFailures();
+        var mediaPath = DatabaseTestHelpers.CreateTempDbPath(Guid.NewGuid().ToString("N") + ".mkv");
+        await File.WriteAllTextAsync(mediaPath, string.Empty);
+        try
+        {
+            var config = new PluginConfiguration
+            {
+                ScanIntroduction = true,
+                ScanCredits = false,
+                ScanRecap = false,
+                ScanPreview = false,
+                ScanCommercial = false,
+                MaxParallelism = 1,
+            };
+            using var scope = EntrypointTestHelpers.CreatePluginScope(config, []);
+            var series1Id = Guid.NewGuid();
+            var season1Id = Guid.NewGuid();
+            var episode1Id = Guid.NewGuid();
+            var series2Id = Guid.NewGuid();
+            var season2Id = Guid.NewGuid();
+            var episode2Id = Guid.NewGuid();
+            var items = JellyfinItems.WithParents(
+                JellyfinItems.Episode(episode1Id, series1Id, season1Id, path: mediaPath, seasonNumber: 1, episodeNumber: 1),
+                JellyfinItems.Episode(episode2Id, series2Id, season2Id, path: mediaPath, seasonNumber: 1, episodeNumber: 1));
+            List<VirtualFolderInfo> folders = [JellyfinItems.Folder("Shows")];
+            var inner = EntrypointTestHelpers.FakeLibraryManager.Create(folders, items);
+            var enumerateReturnsEmpty = false;
+            var libraryManager = EntrypointTestHelpers.FakeLibraryManager.Create(
+                folders,
+                query => enumerateReturnsEmpty && query?.ParentId != Guid.Empty && query?.AncestorIds is null or { Length: 0 }
+                    ? []
+                    : [.. inner.GetItemList(query!, false)],
+                id => inner.GetItemById(id));
+            EntrypointTestHelpers.SetPrivateField(Plugin.Instance!, "_libraryManager", libraryManager);
+            var database = DatabaseTestHelpers.CreateTempSegmentDatabase();
+            var ffmpeg = new StubFFmpegService
+            {
+                VersionCheck = () => false,
+                KeyframeScan = (_, _) => [],
+                RangeBlackFrames = (_, _, _, _, _) => [],
+                Silence = (_, _, _) => [],
+            };
+            var analyzer = new BaseItemAnalyzerTask(
+                NullLoggerFactory.Instance,
+                EntrypointTestHelpers.CreateSeasonResolver(libraryManager),
+                ffmpeg,
+                DatabaseTestHelpers.CreateTempCacheService(),
+                cacheDatabase: null!,
+                database);
+            var progress = new RecordingProgress();
+            var session = new BaseItemAnalyzerTask.LibrarySliceSession(progress);
+
+            Assert.False(await analyzer.AnalyzeItemsSliceAsync(progress, CancellationToken.None, shouldYield: () => true, session: session));
+            Assert.Equal(1, ffmpeg.VersionCheckCalls);
+            Assert.Contains(series1Id, session.CompletedOwners.Keys);
+            Assert.Equal([0, 50], progress.Values);
+
+            WarningManager.RecordFingerprintFailure("slice-1 failure");
+            // Change scan modes and simulate a transient empty library enumeration before resuming.
+            config.ScanCredits = true;
+            enumerateReturnsEmpty = true;
+
+            Assert.True(await analyzer.AnalyzeItemsSliceAsync(progress, CancellationToken.None, shouldYield: () => false, session: session));
+
+            Assert.Equal(1, ffmpeg.VersionCheckCalls);
+            var series2Snapshot = await database.GetSeasonQueueSnapshotAsync(season2Id, [episode2Id]);
+            Assert.Contains((episode2Id, AnalysisMode.Introduction), series2Snapshot.AnalysisRecords.Keys);
+            Assert.DoesNotContain((episode2Id, AnalysisMode.Credits), series2Snapshot.AnalysisRecords.Keys);
+            Assert.Equal(["slice-1 failure"], WarningManager.GetFingerprintFailures().Failures);
+            Assert.Equal([0, 50, 99, 100], progress.Values);
+        }
+        finally
+        {
+            WarningManager.ResetFingerprintFailures();
+            File.Delete(mediaPath);
+        }
     }
 
     private static readonly Guid CreditsSeasonId = Guid.NewGuid();

@@ -26,11 +26,13 @@ namespace IntroSkipper.Services;
 /// nothing absorbs it, a repeated key joins the pending scan of that key, one requested
 /// while its scan runs queues a follow-up pass, and the season is resolved when the pass
 /// starts, not when the scan was requested. A library pass (from the scheduled task)
-/// starts once the worker is free and every pending manual scan has run. It covers no
+/// starts once the worker is free and every pending manual scan has run. Once it has
+/// started at least one season in a slice, it yields between seasons whenever a manual
+/// scan is queued or changed items are due, keeping its completed seasons and owners so
+/// it resumes without repeating or skipping work after queued requests run. It covers no
 /// pending request: changed items still run in their own pass once due, a cheap one when
-/// the library pass already analyzed them. A pass waits for the pass in flight; only the
-/// scheduled task's own token or shutdown cancels a running pass. Requests arriving during
-/// a pass wait for the next one. Pending requests are dropped on shutdown.
+/// the library pass already analyzed them. Only the scheduled task's own token or shutdown
+/// cancels a library request. Pending requests are dropped on shutdown.
 /// </remarks>
 /// <param name="analyzer">Analyzer run by every pass.</param>
 /// <param name="seasonResolver">Resolver of the season a manual scan erases and analyzes.</param>
@@ -205,7 +207,7 @@ public sealed partial class AnalysisScheduler(
     /// <param name="cancellationToken">Cancels this request only. While it waits it is withdrawn and the call returns at once; once its pass runs, the pass is cancelled and the call returns when it has stopped. Other requests stay queued.</param>
     /// <returns>A task that completes when the pass has run.</returns>
     /// <exception cref="OperationCanceledException">The request was cancelled, or the queue has stopped.</exception>
-    /// <exception cref="InvalidOperationException">A library pass is already requested and has not started.</exception>
+    /// <exception cref="InvalidOperationException">A library pass is already pending or running.</exception>
     public async Task RunLibraryAsync(IProgress<double> progress, CancellationToken cancellationToken)
     {
         var request = new LibraryRequest(progress, NewCompletion(), cancellationToken);
@@ -216,9 +218,9 @@ public sealed partial class AnalysisScheduler(
                 throw new OperationCanceledException("The analysis queue has stopped.");
             }
 
-            if (_libraryRequest is not null)
+            if (_libraryRequest is not null || _running?.Kind is PassKind.Library)
             {
-                throw new InvalidOperationException("A library pass is already requested.");
+                throw new InvalidOperationException("A library pass is already pending or running.");
             }
 
             _libraryRequest = request;
@@ -344,38 +346,99 @@ public sealed partial class AnalysisScheduler(
         }
     }
 
-    // Under _lock. Manual scans go first, then the library pass, then changed items once
-    // their quiet period has elapsed.
+    // Under _lock. Manual scans go first. When a library pass has yielded, due changed
+    // items get a turn before the library pass resumes; an initial library request still
+    // runs ahead of changed items.
     private (Pass? Pass, DateTimeOffset? Due) Dequeue()
     {
         if (_manualScans.Count > 0)
         {
             var scan = _manualScans[0];
             _manualScans.RemoveAt(0);
-            return (new Pass(PassKind.ManualScan, scan.Key, cancellationToken => RunScanAsync(scan.Key, cancellationToken), scan.Completions, null, CancellationToken.None), null);
+            return (new Pass(
+                PassKind.ManualScan,
+                scan.Key,
+                async cancellationToken =>
+                {
+                    await RunScanAsync(scan.Key, cancellationToken).ConfigureAwait(false);
+                    return true;
+                },
+                scan.Completions,
+                null,
+                null,
+                CancellationToken.None), null);
+        }
+
+        if (_libraryRequest is { IsContinuation: true } && ChangedItemsAreDue(out _))
+        {
+            return DequeueChangedItems();
         }
 
         if (_libraryRequest is { } library)
         {
             _libraryRequest = null;
-            return (new Pass(PassKind.Library, null, cancellationToken => _analyzer.AnalyzeItemsAsync(library.Progress, cancellationToken), [library.Completion], null, library.CancellationToken), null);
+            library.IsContinuation = false;
+            return (new Pass(
+                PassKind.Library,
+                null,
+                cancellationToken => _analyzer.AnalyzeItemsSliceAsync(
+                    library.Session.Progress,
+                    cancellationToken,
+                    shouldYield: ShouldYieldLibrary,
+                    session: library.Session),
+                [library.Completion],
+                null,
+                library,
+                library.CancellationToken), null);
         }
 
-        if (_changedCompletion is not { } changed)
+        if (_changedCompletion is null)
         {
             return (null, null);
         }
 
-        var due = _lastChange + QuietPeriod;
-        if (_timeProvider.GetUtcNow() < due)
+        if (!ChangedItemsAreDue(out var due))
         {
             return (null, due);
         }
 
+        return DequeueChangedItems();
+    }
+
+    // Under _lock.
+    private bool ChangedItemsAreDue(out DateTimeOffset due)
+    {
+        due = _lastChange + QuietPeriod;
+        return _changedCompletion is not null && _timeProvider.GetUtcNow() >= due;
+    }
+
+    private bool ShouldYieldLibrary()
+    {
+        lock (_lock)
+        {
+            return _manualScans.Count > 0 || ChangedItemsAreDue(out _);
+        }
+    }
+
+    // Under _lock.
+    private (Pass? Pass, DateTimeOffset? Due) DequeueChangedItems()
+    {
+        var changed = _changedCompletion!;
         var itemIds = _changedItems.ToHashSet();
         _changedItems.Clear();
         _changedCompletion = null;
-        return (new Pass(PassKind.ChangedItems, null, cancellationToken => _analyzer.AnalyzeItemsAsync(NoProgress, cancellationToken, itemIds), [changed], itemIds, CancellationToken.None), null);
+        return (new Pass(
+            PassKind.ChangedItems,
+            null,
+            async cancellationToken =>
+            {
+                await _analyzer.AnalyzeItemsAsync(NoProgress, cancellationToken, itemIds).ConfigureAwait(false);
+                return true;
+            },
+            [changed],
+            itemIds,
+            null,
+            CancellationToken.None), null);
     }
 
     // Waits for a request, or until the pending changed items are due, whichever is first.
@@ -411,9 +474,10 @@ public sealed partial class AnalysisScheduler(
         LogPassStarting(_logger, pass.Kind);
         var outcome = PassOutcome.Completed;
         Exception? failure = null;
+        var completed = true;
         try
         {
-            await pass.Run(cancellationToken).ConfigureAwait(false);
+            completed = await pass.Run(cancellationToken).ConfigureAwait(false);
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
@@ -428,6 +492,9 @@ public sealed partial class AnalysisScheduler(
         }
 
         var retryChangedItems = pass.ChangedItemIds is not null && failure is FFmpegCapabilityCheckInconclusiveException;
+        var deferLibrarySlice = pass.LibraryRequest is not null && outcome is PassOutcome.Completed && !completed;
+        var libraryRequeued = false;
+        var cancelToken = cancellationToken;
 
         // The pass is over before its handles complete, so whoever awaits one sees the
         // queue idle, and a manual scan's result is recorded first, so a poll that finds
@@ -436,6 +503,26 @@ public sealed partial class AnalysisScheduler(
         lock (_lock)
         {
             _running = null;
+            if (deferLibrarySlice && !_stopped && !pass.CancellationToken.IsCancellationRequested)
+            {
+                pass.LibraryRequest!.IsContinuation = true;
+                _libraryRequest = pass.LibraryRequest;
+                libraryRequeued = true;
+            }
+            else if (deferLibrarySlice)
+            {
+                // The slice yielded, but shutdown or request cancellation prevented its
+                // continuation from being queued. Ensure the reported cancellation token is
+                // already cancelled even if StopAsync has not yet fired _stopping.
+                outcome = PassOutcome.Cancelled;
+                if (!cancelToken.IsCancellationRequested)
+                {
+                    cancelToken = pass.CancellationToken.IsCancellationRequested
+                        ? pass.CancellationToken
+                        : new CancellationToken(canceled: true);
+                }
+            }
+
             if (retryChangedItems && !_stopped)
             {
                 _changedItems.UnionWith(pass.ChangedItemIds!);
@@ -456,6 +543,12 @@ public sealed partial class AnalysisScheduler(
             }
         }
 
+        if (libraryRequeued)
+        {
+            LogLibrarySliceYielded(_logger);
+            return;
+        }
+
         foreach (var completion in pass.Completions)
         {
             switch (outcome)
@@ -464,7 +557,7 @@ public sealed partial class AnalysisScheduler(
                     completion.TrySetResult();
                     break;
                 case PassOutcome.Cancelled:
-                    completion.TrySetCanceled(cancellationToken);
+                    completion.TrySetCanceled(cancelToken);
                     break;
                 default:
                     // The failure is logged above, so a feeder may drop its handle. Reading
@@ -515,18 +608,31 @@ public sealed partial class AnalysisScheduler(
     [LoggerMessage(Level = LogLevel.Information, Message = "Analysis queue stopped; {Count} pending requests dropped")]
     private static partial void LogStoppedWithPendingRequests(ILogger logger, int count);
 
+    [LoggerMessage(Level = LogLevel.Information, Message = "Library analysis yielded between seasons for queued work; the same request will resume afterwards")]
+    private static partial void LogLibrarySliceYielded(ILogger logger);
+
     private sealed record ManualScan(Guid Key, List<TaskCompletionSource> Completions);
 
-    private sealed record LibraryRequest(IProgress<double> Progress, TaskCompletionSource Completion, CancellationToken CancellationToken);
+    private sealed class LibraryRequest(IProgress<double> progress, TaskCompletionSource completion, CancellationToken cancellationToken)
+    {
+        public BaseItemAnalyzerTask.LibrarySliceSession Session { get; } = new(progress);
+
+        public TaskCompletionSource Completion { get; } = completion;
+
+        public CancellationToken CancellationToken { get; } = cancellationToken;
+
+        public bool IsContinuation { get; set; }
+    }
 
     // What the worker runs. Kind names it in the log; ScanKey is set for a manual scan so
     // the status can report the key running and a failure is remembered against it.
     private sealed record Pass(
         PassKind Kind,
         Guid? ScanKey,
-        Func<CancellationToken, Task> Run,
+        Func<CancellationToken, Task<bool>> Run,
         List<TaskCompletionSource> Completions,
         HashSet<Guid>? ChangedItemIds,
+        LibraryRequest? LibraryRequest,
         CancellationToken CancellationToken);
 }
 
