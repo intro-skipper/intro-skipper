@@ -1133,13 +1133,13 @@ internal sealed partial class ChromaprintAnalyzer(
     /// <returns>Inverted index.</returns>
     private InvertedIndex CreateInvertedIndex(Guid id, uint[] fingerprint)
     {
-        if (_invertedIndexCache.TryGetValue(id, out var cached))
+        var shiftWindow = _config.InvertedIndexShift;
+        if (_invertedIndexCache.TryGetValue(id, out var cached) && cached.ShiftWindow == shiftWindow)
         {
             return cached;
         }
 
         var positions = new Dictionary<uint, int>(fingerprint.Length);
-        var shiftWindow = _config.InvertedIndexShift;
         var near = shiftWindow is >= 0 and <= NearFilterMaximumShift ? new BitArray(NearBitCount) : null;
 
         for (var i = 0; i < fingerprint.Length; i++)
@@ -1161,7 +1161,7 @@ internal sealed partial class ChromaprintAnalyzer(
             }
         }
 
-        var index = new InvertedIndex(positions, near);
+        var index = new InvertedIndex(positions, near, shiftWindow);
         _invertedIndexCache[id] = index;
 
         return index;
@@ -1198,7 +1198,7 @@ internal sealed partial class ChromaprintAnalyzer(
 
     private readonly record struct ConsensusRangeKey(Guid EpisodeId, long StartSecond, long EndSecond);
 
-    private sealed record InvertedIndex(Dictionary<uint, int> Positions, BitArray? Near);
+    private sealed record InvertedIndex(Dictionary<uint, int> Positions, BitArray? Near, int ShiftWindow);
 }
 
 /// <summary>

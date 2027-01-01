@@ -259,8 +259,8 @@ public class TestChromaprintAnalyzer
         int rhsDelta,
         bool expectsMatch)
     {
-        var lhs = Enumerable.Range(0, 200).Select(i => i == 0 ? lhsBase : unchecked(0x100000u + ((uint)i * 0x1000u))).ToArray();
-        var rhs = lhs.Select((point, i) => i == 0 ? unchecked((uint)(lhsBase + rhsDelta)) : unchecked(point + 0x100u)).ToArray();
+        uint[] lhs = [.. Enumerable.Range(0, 200).Select(i => i == 0 ? lhsBase : unchecked(0x100000u + ((uint)i * 0x1000u)))];
+        uint[] rhs = [.. lhs.Select((point, i) => i == 0 ? unchecked((uint)(lhsBase + rhsDelta)) : unchecked(point + 0x100u))];
         var analyzer = new ChromaprintAnalyzer(
             NullLogger<ChromaprintAnalyzer>.Instance,
             null!,
