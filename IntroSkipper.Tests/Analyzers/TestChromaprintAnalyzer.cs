@@ -253,6 +253,9 @@ public class TestChromaprintAnalyzer
     [InlineData(0, 0x100000u, 0, true)]
     [InlineData(0, 0x100000u, 1, false)]
     [InlineData(0, 0x100000u, -1, false)]
+    [InlineData(33, 0x100000u, 33, true)]
+    [InlineData(33, 0x100000u, 34, false)]
+    [InlineData(-1, 0x100000u, 0, false)]
     public void CompareEpisodes_NearFilterMatchesValuesWithinShiftIncludingWrapAround(
         int shiftWindow,
         uint lhsBase,
@@ -287,6 +290,40 @@ public class TestChromaprintAnalyzer
             Assert.False(left.Valid);
             Assert.False(right.Valid);
         }
+    }
+
+    [Fact]
+    public void CompareEpisodes_RebuildsCachedNearFilterWhenShiftWindowWidens()
+    {
+        // Offset by 8 so index 0 falls in a different NearBit bucket (value >> 3); reusing a
+        // cached shift-0 filter after widening to 8 would miss the match.
+        var lhsId = Guid.NewGuid();
+        var rhsId = Guid.NewGuid();
+        uint[] lhs = [.. Enumerable.Range(0, 200).Select(i => 0x100000u + ((uint)i * 0x1000u))];
+        uint[] rhs = [.. lhs.Select((point, i) => i == 0 ? point + 8u : point + 0x100u)];
+        var config = new PluginConfiguration
+        {
+            MinimumIntroDuration = 1,
+            MaximumFingerprintPointDifferences = 32,
+            InvertedIndexShift = 0,
+        };
+        var analyzer = new ChromaprintAnalyzer(
+            NullLogger<ChromaprintAnalyzer>.Instance,
+            null!,
+            null!,
+            DatabaseTestHelpers.CreateTempSegmentDatabase(),
+            config);
+
+        var (narrowLeft, narrowRight) = analyzer.CompareEpisodes(lhsId, lhs, rhsId, rhs);
+        Assert.False(narrowLeft.Valid);
+        Assert.False(narrowRight.Valid);
+
+        config.InvertedIndexShift = 8;
+        var (wideLeft, wideRight) = analyzer.CompareEpisodes(lhsId, lhs, rhsId, rhs);
+        Assert.True(wideLeft.Valid);
+        Assert.Equal(0, wideLeft.Start);
+        Assert.Equal(199 * ChromaprintConstants.SampleDuration, wideLeft.End);
+        Assert.Equal((wideLeft.Start, wideLeft.End), (wideRight.Start, wideRight.End));
     }
 
     [Fact]
