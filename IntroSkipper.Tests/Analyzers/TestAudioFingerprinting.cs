@@ -64,6 +64,45 @@ public class TestAudioFingerprinting
     }
 
     /// <summary>
+    /// Seeking to 0 lands on the first video keyframe and drops audio stored before it.
+    /// When fingerprinting from the start of a file whose video starts after its audio,
+    /// the fingerprint must match an audio-only copy of the same track.
+    /// </summary>
+    [FactSkipFFmpegTests]
+    public async Task FingerprintAsync_FromZero_KeepsAudioBeforeFirstVideoKeyframe()
+    {
+        using var directory = new TempDirectory();
+        var muxed = directory.Join("late-video.mkv");
+        var audioOnly = directory.Join("audio-only.mkv");
+        var runner = new FFmpegProcessRunner(NullLogger.Instance);
+        await runner.RunAsync(
+            "ffmpeg",
+            [
+                "-y", "-v", "error",
+                "-i", "../../../audio/big_buck_bunny_intro.mp3",
+                "-itsoffset", "0.25",
+                "-f", "lavfi", "-i", "testsrc2=s=64x36:r=25:d=10",
+                "-map", "0:a", "-map", "1:v",
+                "-c:a", "flac",
+                "-c:v", "libx264", "-g", "25",
+                "-shortest",
+                muxed,
+            ]);
+        await runner.RunAsync("ffmpeg", ["-y", "-v", "error", "-i", muxed, "-vn", "-c:a", "copy", audioOnly]);
+
+        var ffmpegService = CreateFFmpegService();
+        var fromMuxed = await ffmpegService.FingerprintAsync(
+            new QueuedEpisode { EpisodeId = Guid.NewGuid(), Path = muxed, IntroFingerprintEnd = 10 },
+            AnalysisMode.Introduction);
+        var fromAudio = await ffmpegService.FingerprintAsync(
+            new QueuedEpisode { EpisodeId = Guid.NewGuid(), Path = audioOnly, IntroFingerprintEnd = 10 },
+            AnalysisMode.Introduction);
+
+        Assert.NotEmpty(fromAudio);
+        Assert.Equal(fromAudio, fromMuxed);
+    }
+
+    /// <summary>
     /// Digital silence produces the same Chromaprint point (<c>0x256df977</c>) in every file,
     /// so two silent clips must not match as shared audio.
     /// </summary>
@@ -201,6 +240,7 @@ public class TestAudioFingerprinting
     /// <summary>
     /// Releases before stream selection fingerprinted ffmpeg's pick unmapped. A preferred language that
     /// selects ffmpeg's pick reuses their rows, also in a file whose default-variant rows are ambiguous.
+    /// Those rows were trimmed by a seek to 0, so the reusable range is the Credits window.
     /// </summary>
     [FactSkipFFmpegTests]
     public async Task PreferredLanguage_ReusesPreStreamSelectionRowOfFfmpegPick()
@@ -212,18 +252,18 @@ public class TestAudioFingerprinting
         using var scope = EntrypointTestHelpers.CreatePluginScope(new PluginConfiguration { PreferredAudioLanguage = "jpn" });
         var cacheDatabase = DatabaseTestHelpers.CreateCacheDatabase(scope.CacheDbPath);
         var ffmpegService = new FFmpegService(NullLogger<FFmpegService>.Instance, new DetectionCacheService(NullLogger<DetectionCacheService>.Instance, cacheDatabase));
-        var episode = new QueuedEpisode { EpisodeId = Guid.NewGuid(), Path = dualTrack, IntroFingerprintEnd = 60 };
+        var episode = new QueuedEpisode { EpisodeId = Guid.NewGuid(), Path = dualTrack, Duration = 1800, CreditsFingerprintStart = 1560, CreditsFingerprintEnd = 1800 };
         uint[] legacy = [111u, 222u, 333u];
         cacheDatabase.Upsert(
             episode.EpisodeId,
-            AnalysisMode.Introduction,
+            AnalysisMode.Credits,
             CacheEntryType.Chromaprint,
-            0,
-            60,
+            1560,
+            1800,
             DetectionCacheService.CompressBrotli(legacy),
-            ConfigHasher.LegacyChromaprintCacheWithoutLanguage(Plugin.Instance!.Configuration, AnalysisMode.Introduction));
+            ConfigHasher.LegacyChromaprintCacheWithoutLanguage(Plugin.Instance!.Configuration, AnalysisMode.Credits));
 
-        Assert.Equal(legacy, await ffmpegService.FingerprintAsync(episode, AnalysisMode.Introduction));
+        Assert.Equal(legacy, await ffmpegService.FingerprintAsync(episode, AnalysisMode.Credits));
     }
 
     /// <summary>

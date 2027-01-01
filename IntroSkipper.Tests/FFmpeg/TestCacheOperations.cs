@@ -33,6 +33,8 @@ public sealed class TestCacheOperations
 {
     private const string MostChannelsStreamCacheVariant = "policy=most-channels";
 
+    private static readonly string ZeroStartFingerprintVariant = ConfigHasher.FingerprintCacheVariant(MostChannelsStreamCacheVariant, startsAtZero: true);
+
     [Theory]
     [InlineData(AnalysisMode.Introduction)]
     [InlineData(AnalysisMode.Credits)]
@@ -189,7 +191,14 @@ public sealed class TestCacheOperations
         using var scope = new CachingPluginScope();
 
         // A row at the episode's real range (start 0, end = IntroFingerprintEnd) is the hit.
-        scope.SeedRow(episode.EpisodeId, AnalysisMode.Introduction, CacheEntryType.Chromaprint, DetectionCacheService.CompressBrotli(fingerprint), 0, 600);
+        scope.SeedRow(
+            episode.EpisodeId,
+            AnalysisMode.Introduction,
+            CacheEntryType.Chromaprint,
+            DetectionCacheService.CompressBrotli(fingerprint),
+            0,
+            600,
+            ConfigHasher.DetectionCache(scope.Config, CacheEntryType.Chromaprint, AnalysisMode.Introduction, ZeroStartFingerprintVariant));
 
         var result = await scope.CreateFFmpegService().FingerprintAsync(episode, AnalysisMode.Introduction);
 
@@ -207,7 +216,14 @@ public sealed class TestCacheOperations
         };
         var fingerprint = new uint[] { 111u, 222u, 333u };
         using var scope = new CachingPluginScope();
-        scope.SeedRow(episode.EpisodeId, AnalysisMode.Introduction, CacheEntryType.Chromaprint, DetectionCacheService.CompressBrotli(fingerprint), 0, 600);
+        scope.SeedRow(
+            episode.EpisodeId,
+            AnalysisMode.Introduction,
+            CacheEntryType.Chromaprint,
+            DetectionCacheService.CompressBrotli(fingerprint),
+            0,
+            600,
+            ConfigHasher.DetectionCache(scope.Config, CacheEntryType.Chromaprint, AnalysisMode.Introduction, ZeroStartFingerprintVariant));
 
         var result = await scope.CreateFFmpegService().FingerprintAsync(episode, AnalysisMode.Recap);
 
@@ -215,8 +231,7 @@ public sealed class TestCacheOperations
     }
 
     /// <summary>
-    /// Upgrade scenario. A release that cached Recap under its own key fingerprinted this
-    /// episode with intro scanning disabled, so only a Recap row exists. The read must serve
+    /// A release that cached Recap under its own key left only a Recap row. The read must serve
     /// it and copy it under the shared Introduction key so later reads take the fast path.
     /// </summary>
     [Fact]
@@ -230,7 +245,14 @@ public sealed class TestCacheOperations
         };
         var fingerprint = new uint[] { 111u, 222u, 333u };
         using var scope = new CachingPluginScope();
-        scope.SeedRow(episode.EpisodeId, AnalysisMode.Recap, CacheEntryType.Chromaprint, DetectionCacheService.CompressBrotli(fingerprint), 0, 600, scope.LegacyHash(AnalysisMode.Recap));
+        scope.SeedRow(
+            episode.EpisodeId,
+            AnalysisMode.Recap,
+            CacheEntryType.Chromaprint,
+            DetectionCacheService.CompressBrotli(fingerprint),
+            0,
+            600,
+            ConfigHasher.DetectionCache(scope.Config, CacheEntryType.Chromaprint, AnalysisMode.Recap, ZeroStartFingerprintVariant));
 
         var result = await scope.CreateFFmpegService().FingerprintAsync(episode, AnalysisMode.Recap);
 
@@ -241,23 +263,22 @@ public sealed class TestCacheOperations
         Assert.Equal(fingerprint, await scope.CreateFFmpegService().FingerprintAsync(episode, AnalysisMode.Introduction));
     }
 
+    /// <summary>
+    /// Pre-stream-selection rows were trimmed by a seek to 0 as well, so only a range that starts
+    /// later in the file, here the Credits window, reuses one.
+    /// </summary>
     [Fact]
-    public async Task CachedFingerprint_ReadsPreStreamSelectionRow()
+    public async Task CachedFingerprint_ReadsPreStreamSelectionCreditsRow()
     {
-        var episode = new QueuedEpisode
-        {
-            EpisodeId = Guid.NewGuid(),
-            Path = "/does/not/exist.mkv",
-            IntroFingerprintEnd = 600,
-        };
+        var episode = CreditsEpisode();
         var fingerprint = new uint[] { 111u, 222u, 333u };
         using var scope = new CachingPluginScope();
 
         // Row written by a release without audio stream selection. The default configuration
         // still fingerprints FFmpeg's default stream, so the row is reusable as-is.
-        scope.SeedRow(episode.EpisodeId, AnalysisMode.Introduction, CacheEntryType.Chromaprint, DetectionCacheService.CompressBrotli(fingerprint), 0, 600, scope.LegacyHash(AnalysisMode.Introduction));
+        scope.SeedRow(episode.EpisodeId, AnalysisMode.Credits, CacheEntryType.Chromaprint, DetectionCacheService.CompressBrotli(fingerprint), 1560, 1800, scope.LegacyHash(AnalysisMode.Credits));
 
-        var result = await scope.CreateFFmpegService().FingerprintAsync(episode, AnalysisMode.Introduction);
+        var result = await scope.CreateFFmpegService().FingerprintAsync(episode, AnalysisMode.Credits);
 
         Assert.Equal(fingerprint, result);
     }
@@ -265,12 +286,7 @@ public sealed class TestCacheOperations
     [Fact]
     public async Task CachedFingerprint_RemainsUsableWhenProcessingSettingsChange()
     {
-        var episode = new QueuedEpisode
-        {
-            EpisodeId = Guid.NewGuid(),
-            Path = "/does/not/exist.mkv",
-            IntroFingerprintEnd = 600,
-        };
+        var episode = CreditsEpisode();
         uint[] fingerprint = [111u, 222u, 333u];
         using var scope = new CachingPluginScope();
 
@@ -278,19 +294,133 @@ public sealed class TestCacheOperations
         // settings, not the fingerprint bytes, and must remain readable after a setting changes.
         scope.SeedRow(
             episode.EpisodeId,
-            AnalysisMode.Introduction,
+            AnalysisMode.Credits,
             CacheEntryType.Chromaprint,
             DetectionCacheService.CompressBrotli(fingerprint),
-            0,
-            600,
-            scope.LegacyHash(AnalysisMode.Introduction));
+            1560,
+            1800,
+            scope.LegacyHash(AnalysisMode.Credits));
 
         Plugin.Instance!.Configuration.MaximumFingerprintPointDifferences++;
 
-        var result = await scope.CreateFFmpegService().FingerprintAsync(episode, AnalysisMode.Introduction);
+        var result = await scope.CreateFFmpegService().FingerprintAsync(episode, AnalysisMode.Credits);
 
         Assert.Equal(fingerprint, result);
     }
+
+    /// <summary>
+    /// A from-start row fingerprinted while the fingerprint passed <c>-ss 0</c> is trimmed to the
+    /// first video keyframe, so the read must miss and fingerprint the range again.
+    /// </summary>
+    [Fact]
+    public async Task CachedFingerprint_RejectsFromStartRowFingerprintedWithSeekZero()
+    {
+        var episode = new QueuedEpisode
+        {
+            EpisodeId = Guid.NewGuid(),
+            Path = "episode.mkv",
+            IntroFingerprintEnd = 600,
+        };
+        uint[] stale = [111u, 222u, 333u, 444u];
+        uint[] fresh = [0x11, 0x22, 0x33, 0x44];
+        using var scope = new CachingPluginScope();
+        using var ffmpeg = new FakeFfmpegScript(string.Empty, [0x11, 0, 0, 0, 0x22, 0, 0, 0, 0x33, 0, 0, 0, 0x44, 0, 0, 0]);
+        scope.SeedRow(
+            episode.EpisodeId,
+            AnalysisMode.Introduction,
+            CacheEntryType.Chromaprint,
+            DetectionCacheService.CompressBrotli(stale),
+            0,
+            600,
+            ConfigHasher.DetectionCache(scope.Config, CacheEntryType.Chromaprint, AnalysisMode.Introduction, MostChannelsStreamCacheVariant));
+
+        var result = await scope.CreateFFmpegService().FingerprintAsync(episode, AnalysisMode.Introduction);
+
+        Assert.Equal(fresh, result);
+        var row = scope.CacheDatabase.FindEntry(episode.EpisodeId, AnalysisMode.Introduction, CacheEntryType.Chromaprint, 0, 600);
+        Assert.NotNull(row);
+        Assert.Equal(
+            ConfigHasher.DetectionCache(scope.Config, CacheEntryType.Chromaprint, AnalysisMode.Introduction, ZeroStartFingerprintVariant),
+            row.ConfigHash);
+    }
+
+    /// <summary>
+    /// Hashless Chromaprint rows written before config hashing existed also used <c>-ss 0</c>, so
+    /// a from-start read must miss and recompute them while a later Credits range keeps its row.
+    /// </summary>
+    [Fact]
+    public async Task CachedFingerprint_RejectsHashlessFromStartRowAndKeepsHashlessCreditsRow()
+    {
+        var introEpisode = new QueuedEpisode
+        {
+            EpisodeId = Guid.NewGuid(),
+            Path = "episode.mkv",
+            IntroFingerprintEnd = 600,
+        };
+        var creditsEpisode = CreditsEpisode();
+        uint[] stale = [111u, 222u, 333u, 444u];
+        uint[] fresh = [0x11, 0x22, 0x33, 0x44];
+        using var scope = new CachingPluginScope();
+        using var ffmpeg = new FakeFfmpegScript(string.Empty, [0x11, 0, 0, 0, 0x22, 0, 0, 0, 0x33, 0, 0, 0, 0x44, 0, 0, 0]);
+        scope.SeedRow(
+            introEpisode.EpisodeId,
+            AnalysisMode.Introduction,
+            CacheEntryType.Chromaprint,
+            DetectionCacheService.CompressBrotli(stale),
+            0,
+            600,
+            string.Empty);
+        scope.SeedRow(
+            creditsEpisode.EpisodeId,
+            AnalysisMode.Credits,
+            CacheEntryType.Chromaprint,
+            DetectionCacheService.CompressBrotli(stale),
+            1560,
+            1800,
+            string.Empty);
+
+        var service = scope.CreateFFmpegService();
+        Assert.Equal(fresh, await service.FingerprintAsync(introEpisode, AnalysisMode.Introduction));
+        Assert.Equal(stale, await service.FingerprintAsync(creditsEpisode, AnalysisMode.Credits));
+
+        var introRow = scope.CacheDatabase.FindEntry(introEpisode.EpisodeId, AnalysisMode.Introduction, CacheEntryType.Chromaprint, 0, 600);
+        Assert.NotNull(introRow);
+        Assert.Equal(
+            ConfigHasher.DetectionCache(scope.Config, CacheEntryType.Chromaprint, AnalysisMode.Introduction, ZeroStartFingerprintVariant),
+            introRow.ConfigHash);
+    }
+
+    /// <summary>
+    /// The from-start variant keys only ranges that begin at 0; a Credits range keeps its row.
+    /// </summary>
+    [Fact]
+    public async Task CachedFingerprint_ServesCreditsRowStartingAfterZero()
+    {
+        var episode = CreditsEpisode();
+        uint[] fingerprint = [111u, 222u, 333u];
+        using var scope = new CachingPluginScope();
+        scope.SeedRow(
+            episode.EpisodeId,
+            AnalysisMode.Credits,
+            CacheEntryType.Chromaprint,
+            DetectionCacheService.CompressBrotli(fingerprint),
+            1560,
+            1800,
+            ConfigHasher.DetectionCache(scope.Config, CacheEntryType.Chromaprint, AnalysisMode.Credits, MostChannelsStreamCacheVariant));
+
+        var result = await scope.CreateFFmpegService().FingerprintAsync(episode, AnalysisMode.Credits);
+
+        Assert.Equal(fingerprint, result);
+    }
+
+    private static QueuedEpisode CreditsEpisode() => new()
+    {
+        EpisodeId = Guid.NewGuid(),
+        Path = "/does/not/exist.mkv",
+        Duration = 1800,
+        CreditsFingerprintStart = 1560,
+        CreditsFingerprintEnd = 1800,
+    };
 
     [Fact]
     public void CachedFingerprint_RejectsUnknownUnscopedHash()
@@ -378,18 +508,16 @@ public sealed class TestCacheOperations
     }
 
     /// <summary>
-    /// Upgrade scenario. Episodes 1 and 2 were analyzed by a release without audio stream
-    /// selection, so their fingerprint rows carry the legacy hash. New episodes 3 and 4 each
-    /// share an intro with one of them and not with each other, so both intros are found only
-    /// if the analyzed episodes stay in the comparison pool and their legacy rows are read.
-    /// Rejecting the rows would leave the new episodes unanalyzed without refingerprinting anyone.
+    /// Episodes 1 and 2 are already analyzed and hold this release's from-start fingerprint row.
+    /// New episodes 3 and 4 each share an intro with one of them and not with each other, so both
+    /// intros are found only if the analyzed episodes stay in the comparison pool and their rows
+    /// are read. Rejecting the rows would leave the new episodes unanalyzed without refingerprinting anyone.
     /// </summary>
     [Fact]
-    public async Task AnalyzeMediaFiles_ComparesNewEpisodesAgainstPreStreamSelectionFingerprints()
+    public async Task AnalyzeMediaFiles_ComparesNewEpisodesAgainstSettledFingerprints()
     {
         using var scope = new CachingPluginScope();
-        var legacyHash = scope.LegacyHash(AnalysisMode.Introduction);
-        var currentHash = ConfigHasher.DetectionCache(Plugin.Instance!.Configuration, CacheEntryType.Chromaprint, AnalysisMode.Introduction, MostChannelsStreamCacheVariant);
+        var currentHash = ConfigHasher.DetectionCache(Plugin.Instance!.Configuration, CacheEntryType.Chromaprint, AnalysisMode.Introduction, ZeroStartFingerprintVariant);
 
         // Twenty shared intro points (about 2.5 s) followed by twenty points unique to the episode.
         static uint[] Points(uint intro, uint unique)
@@ -411,9 +539,8 @@ public sealed class TestCacheOperations
                 episode.SetAnalyzed(AnalysisMode.Introduction, EpisodeState.Analyzed);
             }
 
-            // Every fingerprint is served from the cache so no ffmpeg runs; only the hash
-            // distinguishes pre-upgrade rows from rows this release wrote.
-            scope.SeedRow(episode.EpisodeId, AnalysisMode.Introduction, CacheEntryType.Chromaprint, DetectionCacheService.CompressBrotli(Points(intro, unique)), 0, 600, analyzed ? legacyHash : currentHash);
+            // Every fingerprint is served from the cache so no ffmpeg runs.
+            scope.SeedRow(episode.EpisodeId, AnalysisMode.Introduction, CacheEntryType.Chromaprint, DetectionCacheService.CompressBrotli(Points(intro, unique)), 0, 600, currentHash);
             episodes.Add(episode);
         }
 
@@ -453,7 +580,7 @@ public sealed class TestCacheOperations
     public async Task AnalyzeMediaFiles_KeepsChapterIntroOfSettledSibling()
     {
         using var scope = new CachingPluginScope();
-        var hash = ConfigHasher.DetectionCache(Plugin.Instance!.Configuration, CacheEntryType.Chromaprint, AnalysisMode.Introduction, MostChannelsStreamCacheVariant);
+        var hash = ConfigHasher.DetectionCache(Plugin.Instance!.Configuration, CacheEntryType.Chromaprint, AnalysisMode.Introduction, ZeroStartFingerprintVariant);
         var database = DatabaseTestHelpers.CreateTempSegmentDatabase();
 
         var episodes = new List<QueuedEpisode>();
@@ -514,9 +641,10 @@ public sealed class TestCacheOperations
         var config = Plugin.Instance!.Configuration;
         var cacheDatabase = scope.CacheDatabase;
 
-        // One row per acceptance path, distinguished by their range keys, plus one settings-
-        // sensitive row whose hash no read path accepts.
-        cacheDatabase.Upsert(itemId, AnalysisMode.Introduction, CacheEntryType.Chromaprint, 0, 100, EntrypointTestHelpers.EmptyJsonArray, ConfigHasher.DetectionCache(config, CacheEntryType.Chromaprint, AnalysisMode.Introduction));
+        // One row per hash the sweep keeps, distinguished by their range keys, plus one settings-
+        // sensitive row whose hash no read path accepts. The legacy and the unsuffixed from-start
+        // rows are no longer read, and stay until the item is deleted or its range is fingerprinted.
+        cacheDatabase.Upsert(itemId, AnalysisMode.Introduction, CacheEntryType.Chromaprint, 0, 100, EntrypointTestHelpers.EmptyJsonArray, ConfigHasher.DetectionCache(config, CacheEntryType.Chromaprint, AnalysisMode.Introduction, ZeroStartFingerprintVariant));
         cacheDatabase.Upsert(itemId, AnalysisMode.Introduction, CacheEntryType.Chromaprint, 0, 200, EntrypointTestHelpers.EmptyJsonArray, scope.LegacyHash(AnalysisMode.Introduction));
         cacheDatabase.Upsert(itemId, AnalysisMode.Introduction, CacheEntryType.Chromaprint, 0, 300, EntrypointTestHelpers.EmptyJsonArray, ConfigHasher.DetectionCache(config, CacheEntryType.Chromaprint, AnalysisMode.Introduction, MostChannelsStreamCacheVariant));
         cacheDatabase.Upsert(itemId, AnalysisMode.Introduction, CacheEntryType.Chromaprint, 0, 400, EntrypointTestHelpers.EmptyJsonArray, string.Empty);
@@ -1386,6 +1514,41 @@ public sealed class TestCacheOperations
         await Assert.ThrowsAsync<InvalidDataException>(() => service.ScanKeyframesAsync(episode, scope.Config));
 
         Assert.Equal(4, logger.Processes.Count(process => process.Contains("rawvideo", StringComparison.Ordinal)));
+    }
+
+    /// <summary>
+    /// Fingerprinting from 0 omits <c>-ss</c> so ffmpeg reads from the first audio packet instead of
+    /// seeking to the first video keyframe; non-zero starts keep <c>-ss</c>.
+    /// </summary>
+    [Theory]
+    [InlineData(AnalysisMode.Introduction, 0.0, 30.0, false)]
+    [InlineData(AnalysisMode.Credits, 100.0, 200.0, true)]
+    public async Task FingerprintAsync_OmitsSeekOnlyWhenStartingAtZero(AnalysisMode mode, double start, double end, bool expectsSeek)
+    {
+        using var scope = new CachingPluginScope();
+        using var ffmpeg = new FakeFfmpegScript(string.Empty, [1, 2, 3, 4]);
+        var logger = new ScanLogger();
+        var episode = new QueuedEpisode
+        {
+            EpisodeId = Guid.NewGuid(),
+            Path = "episode.mkv",
+            Duration = 300,
+            IntroFingerprintEnd = mode == AnalysisMode.Introduction ? end : 60,
+            CreditsFingerprintStart = mode == AnalysisMode.Credits ? start : 100,
+            CreditsFingerprintEnd = mode == AnalysisMode.Credits ? end : 200,
+        };
+
+        await scope.CreateFFmpegService(logger).FingerprintAsync(episode, mode);
+
+        var run = Assert.Single(logger.Processes, process => process.Contains("chromaprint", StringComparison.Ordinal));
+        if (expectsSeek)
+        {
+            Assert.Contains($"-ss {start.ToString(System.Globalization.CultureInfo.InvariantCulture)} -i ", run, StringComparison.Ordinal);
+        }
+        else
+        {
+            Assert.DoesNotMatch(@"(?:^|\s)-ss(?:\s|=|$)", run);
+        }
     }
 
     /// <summary>

@@ -1446,11 +1446,14 @@ internal sealed partial class FFmpegService : IFFmpegService
             preferredLanguage,
             configuration.PreferAudioStreamWithMostChannels,
             cancellationToken).ConfigureAwait(false);
-        var cacheVariant = streamSelection?.CacheVariant;
+        // A range from the start of the file carries its own variant: rows fingerprinted before the
+        // seek was omitted hold a fingerprint trimmed to the first video keyframe.
+        var cacheVariant = ConfigHasher.FingerprintCacheVariant(streamSelection?.CacheVariant, start <= 0);
 
         // Rows written before stream selection existed came from FFmpeg's default stream, so
-        // they are only reusable when that is still the effective stream.
-        string? LegacyConfigHash(AnalysisMode rowMode) => streamSelection?.SelectsDefaultStream == true
+        // they are only reusable when that is still the effective stream. They were trimmed by a
+        // seek to 0 as well, so only later ranges reuse them.
+        string? LegacyConfigHash(AnalysisMode rowMode) => streamSelection?.SelectsDefaultStream == true && start > 0
             ? ConfigHasher.LegacyChromaprintCacheWithoutLanguage(configuration, rowMode)
             : null;
 
@@ -1474,12 +1477,19 @@ internal sealed partial class FFmpegService : IFFmpegService
 
         LogFingerprinting(_logger, start, end, episode.Path, episode.EpisodeId);
 
-        var args = new List<string>
+        // A seek to 0 lands on the first video keyframe and drops audio stored before it.
+        List<string> args = [];
+        if (start > 0)
         {
-            "-ss", start.ToString(CultureInfo.InvariantCulture),
+            args.Add("-ss");
+            args.Add(start.ToString(CultureInfo.InvariantCulture));
+        }
+
+        args.AddRange(
+        [
             "-i", episode.Path,
             "-to", (end - start).ToString(CultureInfo.InvariantCulture),
-        };
+        ]);
 
         if (streamSelection?.StreamIndex is int streamIndex)
         {
