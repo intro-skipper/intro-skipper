@@ -9,18 +9,64 @@ import type { EpisodeItem, SegmentDto, ApiResult } from "../types.ts";
 
 /** Delay before filtering the episode list (ms). */
 const FILTER_DEBOUNCE_MS = 120;
+const SEGMENT_FETCH_CONCURRENCY = 6;
 
 /** One season's worth of episodes. `signal` is the season panel's lifetime. */
 type EpisodeListView = {
     episodes: EpisodeItem[];
-    segments: Array<ApiResult<SegmentDto[]> | null>;
-    isMovie?: boolean;
+    movieSegments?: ApiResult<SegmentDto[]>;
     disable?: {
         ids: string[];
         onChange: (itemId: string, disabled: boolean) => Promise<void>;
     };
     signal: AbortSignal;
 };
+
+function visibleSegmentLoader(signal: AbortSignal) {
+    const loads = new Map<Element, () => Promise<void>>();
+    const ready = new Set<Element>();
+    let active = 0;
+    const observer = new IntersectionObserver(
+        (entries) => {
+            for (const { target, isIntersecting } of entries) {
+                if (isIntersecting && loads.has(target)) ready.add(target);
+                else ready.delete(target);
+            }
+            drain();
+        },
+        { rootMargin: "800px 0px" },
+    );
+
+    function drain(): void {
+        for (const card of ready) {
+            if (active >= SEGMENT_FETCH_CONCURRENCY || signal.aborted) return;
+            const load = loads.get(card)!;
+            observer.unobserve(card);
+            loads.delete(card);
+            ready.delete(card);
+            active++;
+            void load().catch(ignoreAbort).finally(() => {
+                active--;
+                drain();
+            });
+        }
+    }
+
+    signal.addEventListener(
+        "abort",
+        () => {
+            observer.disconnect();
+            ready.clear();
+            loads.clear();
+        },
+        { once: true },
+    );
+
+    return (card: HTMLElement, load: () => Promise<void>) => {
+        loads.set(card, load);
+        observer.observe(card);
+    };
+}
 
 /**
  * The filterable episode cards of the Timestamps browser. `signal` is the
@@ -39,6 +85,7 @@ export function episodeList(signal: AbortSignal): {
     hasUnsavedEdits: () => boolean;
 } {
     const container = el("div", { className: "ts-episodes" });
+    const episodeNumber = new Intl.NumberFormat(undefined, { minimumIntegerDigits: 2 });
 
     const filterBar = el("div", { className: "ts-filter-bar" });
     const filterInput = el("input", {
@@ -76,25 +123,26 @@ export function episodeList(signal: AbortSignal): {
         return minutes + "\u00a0min";
     }
 
-    let isMovieView = false;
     let currentDisabledIds = new Set<string>();
     let onDisabledChange: ((itemId: string, disabled: boolean) => Promise<void>) | null = null;
 
     function buildCard(
         ep: EpisodeItem,
-        result: ApiResult<SegmentDto[]> | null,
         index: number,
+        movieSegments: ApiResult<SegmentDto[]> | undefined,
+        observe: ReturnType<typeof visibleSegmentLoader>,
     ): HTMLElement {
+        const { signal } = editorsScope;
         const card = el("div", { className: "ts-episode-card" });
 
         const img = el("img", {
             className: "ts-episode-thumb",
+            loading: "lazy",
             src: getImageUrl(ep.Id),
             alt: "",
             width: "64",
             height: "38",
         });
-        img.loading = "lazy";
         img.onerror = () => {
             img.style.display = "none";
         };
@@ -103,10 +151,7 @@ export function episodeList(signal: AbortSignal): {
         const info = el("div", { className: "ts-episode-info" });
 
         const header = el("div", { className: "ts-episode-header" });
-        const prefix = isMovieView
-            ? ""
-            : (ep.IndexNumber ?? index + 1).toLocaleString(undefined, { minimumIntegerDigits: 2 }) +
-              ": ";
+        const prefix = movieSegments ? "" : episodeNumber.format(ep.IndexNumber ?? index + 1) + ": ";
         header.append(el("span", { className: "ts-episode-name" }, prefix + ep.Name));
         const runtime = ticksToMinutes(ep.RunTimeTicks);
         if (runtime) {
@@ -117,7 +162,12 @@ export function episodeList(signal: AbortSignal): {
         }
         info.append(header);
 
-        if (!result || !result.ok) {
+        function showSegments(result: ApiResult<SegmentDto[]>): void {
+            if (result.ok) {
+                attachSegmentUi(ep, header, info, result.data);
+                return;
+            }
+
             const errorDiv = el("div", { className: "ts-episode-error" });
             errorDiv.append(document.createTextNode("Failed to load segments"));
 
@@ -129,7 +179,7 @@ export function episodeList(signal: AbortSignal): {
                 // disabled (not pointer-events) so keyboard activation cannot
                 // start a second concurrent retry.
                 retryBtn.disabled = true;
-                const retryResult = await api.getEpisodeSegments(ep.Id, editorsScope.signal);
+                const retryResult = await api.getEpisodeSegments(ep.Id, signal);
                 if (retryResult.ok) {
                     info.removeChild(errorDiv);
                     attachSegmentUi(ep, header, info, retryResult.data);
@@ -141,10 +191,20 @@ export function episodeList(signal: AbortSignal): {
             retryBtn.addEventListener("click", () => void retry().catch(ignoreAbort));
             errorDiv.append(retryBtn);
             info.append(errorDiv);
-        } else {
-            attachSegmentUi(ep, header, info, result.data);
         }
 
+        if (movieSegments) {
+            showSegments(movieSegments);
+        } else {
+            const loading = el("div", { className: "ts-status-msg" }, "Loading timestamps…");
+            info.append(loading);
+            observe(card, async () => {
+                const result = await api.getEpisodeSegments(ep.Id, signal);
+                signal.throwIfAborted();
+                loading.remove();
+                showSegments(result);
+            });
+        }
         card.append(info);
         return card;
     }
@@ -267,10 +327,9 @@ export function episodeList(signal: AbortSignal): {
         const query = filterInput.value.toLowerCase();
         let visibleCount = 0;
         currentCards.forEach((card, i) => {
-            const name = currentEpisodes[i]?.Name?.toLowerCase() ?? "";
-            const visible = !query || name.includes(query);
-            card.hidden = !visible;
-            if (visible) visibleCount++;
+            const hidden = query !== "" && !currentEpisodes[i].Name.toLowerCase().includes(query);
+            if (card.hidden !== hidden) card.hidden = hidden;
+            if (!hidden) visibleCount++;
         });
 
         if (query && visibleCount === 0) {
@@ -311,7 +370,6 @@ export function episodeList(signal: AbortSignal): {
         render(view) {
             dropEditors();
             editorsScope = childScope(view.signal);
-            isMovieView = view.isMovie ?? false;
             currentDisabledIds = new Set(view.disable?.ids);
             onDisabledChange = view.disable?.onChange ?? null;
             currentEpisodes = view.episodes;
@@ -326,8 +384,9 @@ export function episodeList(signal: AbortSignal): {
                 return;
             }
 
+            const observe = visibleSegmentLoader(editorsScope.signal);
             for (let i = 0; i < view.episodes.length; i++) {
-                const card = buildCard(view.episodes[i], view.segments[i] ?? null, i);
+                const card = buildCard(view.episodes[i], i, view.movieSegments, observe);
                 currentCards.push(card);
                 listEl.append(card);
             }

@@ -1,9 +1,11 @@
 import { el } from "./dom.ts";
 import { showTitle } from "../utils.ts";
+import { isAbortError } from "../lifecycle.ts";
 import type { ShowItem } from "../types.ts";
 
 /** Delay before executing a search query (ms). */
 const SEARCH_DEBOUNCE_MS = 150;
+const RESULT_BATCH_SIZE = 50;
 
 let searchListCounter = 0;
 
@@ -12,16 +14,9 @@ export type BreadcrumbSegment = {
     onClick?: () => void;
 };
 
-
-type SearchOption = {
-    id: string;
-    show: ShowItem;
-    element: HTMLElement;
-};
-
 type BreadcrumbNavOptions = {
     segments: BreadcrumbSegment[];
-    allShows: ShowItem[];
+    getShows: () => Promise<ShowItem[]>;
     onSearchSelect: (show: ShowItem) => void;
     /** The tab's lifetime; the search box's listeners end with it. */
     signal: AbortSignal;
@@ -30,7 +25,6 @@ type BreadcrumbNavOptions = {
 export function breadcrumbNav(opts: BreadcrumbNavOptions): {
     container: HTMLElement;
     updateSegments: (segments: BreadcrumbSegment[]) => void;
-    updateShows: (shows: ShowItem[]) => void;
 } {
     const { signal } = opts;
     const container = el("div", { className: "ts-top-bar" });
@@ -63,46 +57,96 @@ export function breadcrumbNav(opts: BreadcrumbNavOptions): {
     searchWrapper.append(searchIcon, searchInput, resultsEl);
     container.append(crumbsNav, searchWrapper);
 
-    let currentShows: ShowItem[] = opts.allShows;
-    let currentResults: SearchOption[] = [];
+    let currentResults: ShowItem[] = [];
     let activeResultIndex = -1;
-
-    function resetActiveResult(): void {
-        activeResultIndex = -1;
-        searchInput.removeAttribute("aria-activedescendant");
-        for (const option of currentResults) {
-            option.element.classList.remove("active");
-            option.element.setAttribute("aria-selected", "false");
-        }
-    }
+    let activeResult: HTMLElement | null = null;
+    let observer: IntersectionObserver | null = null;
+    let debounceTimer: ReturnType<typeof setTimeout> | undefined;
+    let searchVersion = 0;
 
     function closeResults(): void {
+        searchVersion++;
+        clearTimeout(debounceTimer);
+        observer?.disconnect();
+        observer = null;
+        activeResultIndex = -1;
+        activeResult = null;
+        currentResults = [];
+        resultsEl.replaceChildren();
         resultsEl.classList.remove("open");
         searchInput.setAttribute("aria-expanded", "false");
-        resetActiveResult();
+        searchInput.removeAttribute("aria-activedescendant");
     }
 
-    function openResults(): void {
-        resultsEl.classList.add("open");
-        searchInput.setAttribute("aria-expanded", "true");
+    function renderBatch(batch: HTMLElement): void {
+        if (batch.firstChild) return;
+        batch.style.blockSize = "";
+        const start = Number(batch.dataset.start);
+        const end = Math.min(start + RESULT_BATCH_SIZE, currentResults.length);
+        for (let i = start; i < end; i++) {
+            const show = currentResults[i];
+            if (currentResults[i - 1]?.LibraryId !== show.LibraryId) {
+                batch.append(el("div", { className: "ts-search-group-label" }, show.LibraryName));
+            }
+            const option = el(
+                "div",
+                {
+                    className: "ts-search-result",
+                    id: `${resultsEl.id}-${i}`,
+                    role: "option",
+                    "aria-selected": "false",
+                    "aria-posinset": String(i + 1),
+                    "aria-setsize": String(currentResults.length),
+                    "data-index": String(i),
+                },
+                showTitle(show),
+            );
+            batch.append(option);
+        }
     }
 
-    function setActiveResult(index: number): void {
-        if (currentResults.length === 0) {
-            resetActiveResult();
+    function renderBatches(): void {
+        observer = new IntersectionObserver((entries) => {
+            for (const entry of entries) {
+                const batch = entry.target as HTMLElement;
+                if (!batch.isConnected) continue;
+                if (entry.isIntersecting) {
+                    renderBatch(batch);
+                } else if (batch.firstChild && !batch.contains(activeResult)) {
+                    batch.style.blockSize = `${entry.boundingClientRect.height}px`;
+                    batch.replaceChildren();
+                }
+            }
+        }, { root: resultsEl, rootMargin: "320px 0px" });
+        for (let i = 0; i < currentResults.length; i += RESULT_BATCH_SIZE) {
+            const batch = el("div", { "data-start": String(i) });
+            batch.style.blockSize = `${Math.min(RESULT_BATCH_SIZE, currentResults.length - i) * 1.75}rem`;
+            resultsEl.append(batch);
+            observer.observe(batch);
+        }
+    }
+
+    function setActiveResult(index: number, scroll = true): void {
+        const next = Math.max(0, Math.min(index, currentResults.length - 1));
+        if (next === activeResultIndex) {
+            if (scroll) activeResult?.scrollIntoView({ block: "nearest" });
             return;
         }
-
-        activeResultIndex = Math.max(0, Math.min(index, currentResults.length - 1));
-        for (let i = 0; i < currentResults.length; i++) {
-            const isActive = i === activeResultIndex;
-            currentResults[i].element.classList.toggle("active", isActive);
-            currentResults[i].element.setAttribute("aria-selected", String(isActive));
+        activeResult?.classList.remove("active");
+        activeResult?.setAttribute("aria-selected", "false");
+        const batch = resultsEl.children[Math.floor(next / RESULT_BATCH_SIZE)] as HTMLElement;
+        const previous = activeResult?.parentElement;
+        if (previous !== batch) {
+            observer?.unobserve(batch);
+            if (previous) observer?.observe(previous);
         }
-
-        const activeResult = currentResults[activeResultIndex];
+        renderBatch(batch);
+        activeResultIndex = next;
+        activeResult = batch.querySelector<HTMLElement>(`[data-index="${next}"]`)!;
+        activeResult.classList.add("active");
+        activeResult.setAttribute("aria-selected", "true");
         searchInput.setAttribute("aria-activedescendant", activeResult.id);
-        activeResult.element.scrollIntoView({ block: "nearest" });
+        if (scroll) activeResult.scrollIntoView({ block: "nearest" });
     }
 
     function selectResult(show: ShowItem): void {
@@ -141,91 +185,64 @@ export function breadcrumbNav(opts: BreadcrumbNavOptions): {
         });
     }
 
-    function appendSearchOption(show: ShowItem, label: string): void {
-        const optionId = "ts-search-result-" + String(currentResults.length + 1);
-        const item = el("div", { className: "ts-search-result", id: optionId }, label);
-        item.setAttribute("role", "option");
-        item.setAttribute("aria-selected", "false");
-
-        const optionIndex = currentResults.length;
-        item.addEventListener("mousemove", () => {
-            setActiveResult(optionIndex);
-        });
-        item.addEventListener("mousedown", (event) => {
-            event.preventDefault();
-        });
-        item.addEventListener("click", () => {
-            selectResult(show);
-        });
-
-        currentResults.push({ id: optionId, show, element: item });
-        resultsEl.append(item);
-    }
-
-    function renderSearchResults(query: string): void {
-        resultsEl.replaceChildren();
-        currentResults = [];
-        resetActiveResult();
-
-        if (!query.trim()) {
-            closeResults();
+    async function renderSearchResults(): Promise<void> {
+        closeResults();
+        const query = searchInput.value.toLowerCase();
+        if (!query.trim()) return;
+        const version = searchVersion;
+        const status = el("div", { className: "ts-search-empty", role: "status" }, "Searching…");
+        resultsEl.append(status);
+        resultsEl.classList.add("open");
+        searchInput.setAttribute("aria-expanded", "true");
+        let shows;
+        try {
+            shows = await opts.getShows();
+        } catch (err) {
+            if (!isAbortError(err)) status.textContent = "Failed to load shows.";
             return;
         }
-
-        const lower = query.toLowerCase();
-        const matches = currentShows.filter((show) => show.Name.toLowerCase().includes(lower));
-
-        if (matches.length === 0) {
-            resultsEl.append(
-                el("div", { className: "ts-search-empty", role: "status" }, "No shows found."),
-            );
-            openResults();
+        if (version !== searchVersion) return;
+        currentResults = shows.filter((show) => show.Name.toLowerCase().includes(query));
+        if (!currentResults.length) {
+            status.textContent = "No shows found.";
             return;
         }
-
-        // Group results by library so duplicate show names stay distinguishable.
-        const grouped: Record<string, ShowItem[]> = {};
-        for (const match of matches) {
-            const libraryName = match.LibraryName;
-            if (!grouped[libraryName]) grouped[libraryName] = [];
-            grouped[libraryName].push(match);
-        }
-
-        for (const libraryName of Object.keys(grouped)) {
-            resultsEl.append(el("div", { className: "ts-search-group-label" }, libraryName));
-            for (const show of grouped[libraryName]) {
-                appendSearchOption(show, showTitle(show));
-            }
-        }
-
-        openResults();
+        status.remove();
+        renderBatches();
+        resultsEl.scrollTop = 0;
         setActiveResult(0);
     }
 
-    let debounceTimer: ReturnType<typeof setTimeout> | null = null;
+    resultsEl.addEventListener("mousedown", (event) => event.preventDefault(), { signal });
+    resultsEl.addEventListener("mousemove", (event) => {
+        const target = event.target;
+        if (target instanceof HTMLElement && target.dataset.index !== undefined) {
+            setActiveResult(Number(target.dataset.index), false);
+        }
+    }, { signal });
+    resultsEl.addEventListener("click", (event) => {
+        const target = event.target;
+        if (target instanceof HTMLElement && target.dataset.index !== undefined) {
+            selectResult(currentResults[Number(target.dataset.index)]);
+        }
+    }, { signal });
     searchInput.addEventListener(
         "input",
         () => {
-            if (debounceTimer) clearTimeout(debounceTimer);
-            debounceTimer = setTimeout(() => {
-                renderSearchResults(searchInput.value);
-            }, SEARCH_DEBOUNCE_MS);
+            closeResults();
+            if (searchInput.value.trim()) {
+                debounceTimer = setTimeout(renderSearchResults, SEARCH_DEBOUNCE_MS);
+            }
         },
         { signal },
     );
-    signal.addEventListener(
-        "abort",
-        () => {
-            if (debounceTimer) clearTimeout(debounceTimer);
-        },
-        { once: true },
-    );
+    signal.addEventListener("abort", closeResults, { once: true });
 
     const handleKeydown = (event: KeyboardEvent) => {
         if (event.key === "ArrowDown") {
             if (!searchInput.value.trim()) return;
             if (!resultsEl.classList.contains("open")) {
-                renderSearchResults(searchInput.value);
+                void renderSearchResults();
             }
             if (currentResults.length > 0) {
                 event.preventDefault();
@@ -246,7 +263,7 @@ export function breadcrumbNav(opts: BreadcrumbNavOptions): {
         } else if (event.key === "Enter") {
             if (!resultsEl.classList.contains("open") || activeResultIndex < 0) return;
             event.preventDefault();
-            selectResult(currentResults[activeResultIndex].show);
+            selectResult(currentResults[activeResultIndex]);
         } else if (event.key === "Escape") {
             closeResults();
         }
@@ -261,7 +278,7 @@ export function breadcrumbNav(opts: BreadcrumbNavOptions): {
 
     const handleFocus = () => {
         if (searchInput.value.trim()) {
-            renderSearchResults(searchInput.value);
+            void renderSearchResults();
         }
     };
 
@@ -275,12 +292,6 @@ export function breadcrumbNav(opts: BreadcrumbNavOptions): {
         container,
         updateSegments(segments: BreadcrumbSegment[]) {
             renderSegments(segments);
-        },
-        updateShows(shows: ShowItem[]) {
-            currentShows = shows;
-            if (searchInput.value.trim()) {
-                renderSearchResults(searchInput.value);
-            }
         },
     };
 }

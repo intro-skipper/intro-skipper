@@ -180,6 +180,15 @@
 
     .ts-breadcrumb-current { color: var(--is-fg); }
 
+    .ts-page-controls {
+        display: flex;
+        align-items: baseline;
+        justify-content: center;
+        gap: var(--is-space-s);
+
+        select { inline-size: auto; }
+    }
+
     .ts-search-wrapper {
         position: relative;
         display: grid;

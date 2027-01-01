@@ -5,6 +5,7 @@ import "./styles/forms.css";
 import { createAppShell } from "./components/app-shell.ts";
 import { Router } from "./router/router.ts";
 import { configStore } from "./store/config-store.ts";
+import { clearListings } from "./store/jellyfin-client.ts";
 import { abortable } from "./lifecycle.ts";
 
 import type { Tab } from "./types.ts";
@@ -32,17 +33,21 @@ const tabs: readonly Tab[] = [
     informationTab,
 ];
 
-const ROOT_SELECTOR = "#intro-skipper-dashboard-root";
+const ROOT_ID = "intro-skipper-dashboard-root";
 const DEFAULT_TAB_ID = "general";
 
 // The mounted page's lifetime. Aborting it tears down the shell, the router and
 // whatever tab is showing.
 let mount: AbortController | null = null;
 let boundRoot: HTMLElement | null = null;
+let boundPage: HTMLElement | null = null;
 
 function destroyMountedPage(): void {
-    mount?.abort();
+    if (!mount) return;
+    mount.abort();
     mount = null;
+    boundRoot?.replaceChildren();
+    clearListings();
 }
 
 function getPageElement(root: HTMLElement): HTMLElement {
@@ -55,14 +60,11 @@ function getPageElement(root: HTMLElement): HTMLElement {
     return page ?? root;
 }
 
-function mountPage(rootEl: HTMLElement): void {
-    destroyMountedPage();
-
-    rootEl.replaceChildren();
-
+function mountPage(): void {
+    if (mount || !boundRoot) return;
     mount = new AbortController();
     const { signal } = mount;
-    const { navEl, contentEl } = createAppShell(rootEl, signal);
+    const { navEl, contentEl } = createAppShell(boundRoot, signal);
     const router = new Router(navEl, contentEl, signal);
 
     for (const tab of tabs) {
@@ -87,24 +89,14 @@ function bindPage(rootEl: HTMLElement): void {
     rootEl.dataset.introSkipperBound = "true";
     boundRoot = rootEl;
 
-    const page = getPageElement(rootEl);
-
-    const handlePageShow = () => {
-        mountPage(rootEl);
-    };
-
-    const handlePageHide = () => {
-        destroyMountedPage();
-    };
-
-    page.addEventListener("pageshow", handlePageShow);
-    page.addEventListener("pagehide", handlePageHide);
-
-    mountPage(rootEl);
+    boundPage = getPageElement(rootEl);
+    boundPage.addEventListener("pageshow", mountPage);
+    boundPage.addEventListener("pagehide", destroyMountedPage);
+    mountPage();
 }
 
 function findAndBind(): boolean {
-    const rootEl = document.querySelector<HTMLElement>(ROOT_SELECTOR);
+    const rootEl = document.getElementById(ROOT_ID);
     if (!rootEl) {
         return false;
     }
@@ -129,6 +121,11 @@ const observer = new MutationObserver(() => {
         }
 
         // Release the evicted view subtree so it can be garbage collected.
+        destroyMountedPage();
+        boundPage?.removeEventListener("pageshow", mountPage);
+        boundPage?.removeEventListener("pagehide", destroyMountedPage);
+        boundPage = null;
+        delete boundRoot.dataset.introSkipperBound;
         boundRoot = null;
     }
 

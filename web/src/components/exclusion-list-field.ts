@@ -1,11 +1,13 @@
 import type { FieldSpec } from "../config/field-spec.ts";
 import { configSchema, type KeyOfKind } from "../config/schema.ts";
 import { configStore, trimmedEntries } from "../store/config-store.ts";
+import { isAbortError } from "../lifecycle.ts";
 import { el } from "./dom.ts";
 import { setDescribedBy } from "./field-bind.ts";
 import { appendFieldMeta } from "./field-meta.ts";
 
 type ListKey = KeyOfKind<"list">;
+const MAX_SUGGESTIONS = 100;
 
 /** Behaviour a tab adds to a list field; the label and copy come from the schema. */
 export type ExclusionListBehaviour = {
@@ -31,6 +33,8 @@ export function exclusionListField(
     const container = el("div", { className: "input-container exclusion-list-field" });
     const inputId = "field-" + id;
     const suggestionsId = inputId + "-suggestions";
+    const datalist = el("datalist", { id: suggestionsId });
+    let suggestions: string[] = [];
 
     const label = el("label", { className: "input-label", for: inputId }, spec.label);
     const input = document.createElement("input");
@@ -104,6 +108,20 @@ export function exclusionListField(
         }
     }
 
+    function refreshSuggestions(): void {
+        const query = input.value.trim().toLocaleLowerCase();
+        const seen = new Set<string>();
+        const options: HTMLOptionElement[] = [];
+        for (const value of suggestions) {
+            const key = value.toLocaleLowerCase();
+            if (!key.includes(query) || seen.has(key)) continue;
+            seen.add(key);
+            options.push(el("option", { value }));
+            if (options.length === MAX_SUGGESTIONS) break;
+        }
+        datalist.replaceChildren(...options);
+    }
+
     async function addCurrentValue(): Promise<void> {
         const value = input.value.trim();
         if (value.length === 0) {
@@ -123,6 +141,7 @@ export function exclusionListField(
 
         configStore.set(id, [...values, value]);
         input.value = "";
+        refreshSuggestions();
         showError(null);
         input.focus();
     }
@@ -158,33 +177,26 @@ export function exclusionListField(
     }
 
     // Suggestions are fetched on first focus so rendering the tab costs no requests.
-    const suggestions = behaviour.suggestions;
-    if (suggestions) {
-        const datalist = el("datalist", { id: suggestionsId });
+    const loadSuggestions = behaviour.suggestions;
+    if (loadSuggestions) {
         input.setAttribute("list", suggestionsId);
         container.append(datalist);
+        input.addEventListener("input", refreshSuggestions, { signal });
 
         input.addEventListener(
             "focus",
             () => {
-                suggestions()
+                loadSuggestions()
                     .then((values) => {
-                        const seen = new Set<string>();
-                        for (const value of trimmedEntries(values)) {
-                            const key = value.toLocaleLowerCase();
-                            if (seen.has(key)) {
-                                continue;
-                            }
-
-                            seen.add(key);
-                            datalist.append(el("option", { value }));
-                        }
+                        if (signal.aborted) return;
+                        suggestions = trimmedEntries(values);
+                        refreshSuggestions();
                     })
                     .catch((error: unknown) => {
-                        console.error("Failed to load exclusion suggestions", error);
+                        if (!isAbortError(error)) console.error("Failed to load exclusion suggestions", error);
                     });
             },
-            { once: true },
+            { once: true, signal },
         );
     }
 
