@@ -232,4 +232,44 @@ public class TestChromaprintAnalyzer
         Assert.Equal((0.0, 260.0), (left.Start, left.End));
         Assert.Equal((0.0, 261.0), (right.Start, right.End));
     }
+
+    [Fact]
+    public void CompareEpisodes_DoesNotMatchDigitalSilencePoint()
+    {
+        const uint DigitalSilence = 0x256df977u;
+        var analyzer = new ChromaprintAnalyzer(
+            NullLogger<ChromaprintAnalyzer>.Instance,
+            null!,
+            null!,
+            DatabaseTestHelpers.CreateTempSegmentDatabase(),
+            new PluginConfiguration
+            {
+                MinimumIntroDuration = 1,
+                MaximumFingerprintPointDifferences = 6,
+                InvertedIndexShift = 1,
+            });
+
+        // Two silent fingerprints share no audio.
+        var silent = Enumerable.Repeat(DigitalSilence, 200).ToArray();
+        var (silentLeft, silentRight) = analyzer.CompareEpisodes(Guid.NewGuid(), silent, Guid.NewGuid(), silent);
+        Assert.False(silentLeft.Valid);
+        Assert.False(silentRight.Valid);
+
+        // A point within MaximumFingerprintPointDifferences bits of digital silence does not match it either.
+        var nearSilent = Enumerable.Repeat(DigitalSilence ^ 1u, 200).ToArray();
+        var (nearLeft, nearRight) = analyzer.CompareEpisodes(Guid.NewGuid(), silent, Guid.NewGuid(), nearSilent);
+        Assert.False(nearLeft.Valid);
+        Assert.False(nearRight.Valid);
+
+        // Shared audio surrounded by digital silence matches only the audio range.
+        var lhs = Enumerable.Repeat(DigitalSilence, 50)
+            .Concat(Enumerable.Range(0, 100).Select(i => 0x1000u + ((uint)i * 0x100u)))
+            .Concat(Enumerable.Repeat(DigitalSilence, 50))
+            .ToArray();
+        var (audioLeft, audioRight) = analyzer.CompareEpisodes(Guid.NewGuid(), lhs, Guid.NewGuid(), lhs);
+        Assert.True(audioLeft.Valid);
+        Assert.Equal(50 * ChromaprintConstants.SampleDuration, audioLeft.Start);
+        Assert.Equal(149 * ChromaprintConstants.SampleDuration, audioLeft.End);
+        Assert.Equal((audioLeft.Start, audioLeft.End), (audioRight.Start, audioRight.End));
+    }
 }

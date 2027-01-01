@@ -63,6 +63,10 @@ internal sealed partial class ChromaprintAnalyzer(
     // A shared region that starts this close to the start of its fingerprint starts at 0.
     private const double StartSnapSeconds = 5;
 
+    // The point Chromaprint emits for digital silence. It matches nothing so silence in two
+    // episodes does not count as shared audio.
+    private const uint DigitalSilencePoint = 0x256df977;
+
     private readonly PluginConfiguration _config = configuration ?? Plugin.Instance?.Configuration ?? new PluginConfiguration();
     private readonly ILogger<ChromaprintAnalyzer> _logger = logger;
     private readonly IFFmpegService _ffmpegService = ffmpegService;
@@ -1022,7 +1026,10 @@ internal sealed partial class ChromaprintAnalyzer(
         for (var i = 0; i < upperLimit; i++)
         {
             var lhsPosition = i + leftOffset;
-            if (BitOperations.PopCount(lhs[lhsPosition] ^ rhs[i + rightOffset]) > _config.MaximumFingerprintPointDifferences)
+            var lhsPoint = lhs[lhsPosition];
+            var rhsPoint = rhs[i + rightOffset];
+            if (lhsPoint == DigitalSilencePoint || rhsPoint == DigitalSilencePoint
+                || BitOperations.PopCount(lhsPoint ^ rhsPoint) > _config.MaximumFingerprintPointDifferences)
             {
                 continue;
             }
