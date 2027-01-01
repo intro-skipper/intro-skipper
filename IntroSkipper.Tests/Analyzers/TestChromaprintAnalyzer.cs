@@ -233,6 +233,99 @@ public class TestChromaprintAnalyzer
         Assert.Equal((0.0, 261.0), (right.Start, right.End));
     }
 
+    // Covers exact matches, every offset within InvertedIndexShift, unsigned wrap-around at 0 and
+    // uint.MaxValue, and offsets just outside the window so the near-point bit filter never drops
+    // a valid shift.
+    [Theory]
+    [InlineData(2, 0x100000u, 0, true)]
+    [InlineData(2, 0x100000u, 1, true)]
+    [InlineData(2, 0x100000u, 2, true)]
+    [InlineData(2, 0x100000u, -1, true)]
+    [InlineData(2, 0x100000u, -2, true)]
+    [InlineData(2, 0x100000u, 3, false)]
+    [InlineData(2, 0x100000u, -3, false)]
+    [InlineData(2, 0u, -1, true)]
+    [InlineData(2, 0u, -2, true)]
+    [InlineData(2, 0u, -3, false)]
+    [InlineData(2, uint.MaxValue, 1, true)]
+    [InlineData(2, uint.MaxValue, 2, true)]
+    [InlineData(2, uint.MaxValue, 3, false)]
+    [InlineData(0, 0x100000u, 0, true)]
+    [InlineData(0, 0x100000u, 1, false)]
+    [InlineData(0, 0x100000u, -1, false)]
+    [InlineData(33, 0x100000u, 33, true)]
+    [InlineData(33, 0x100000u, 34, false)]
+    [InlineData(-1, 0x100000u, 0, false)]
+    public void CompareEpisodes_NearFilterMatchesValuesWithinShiftIncludingWrapAround(
+        int shiftWindow,
+        uint lhsBase,
+        int rhsDelta,
+        bool expectsMatch)
+    {
+        uint[] lhs = [.. Enumerable.Range(0, 200).Select(i => i == 0 ? lhsBase : unchecked(0x100000u + ((uint)i * 0x1000u)))];
+        uint[] rhs = [.. lhs.Select((point, i) => i == 0 ? unchecked((uint)(lhsBase + rhsDelta)) : unchecked(point + 0x100u))];
+        var analyzer = new ChromaprintAnalyzer(
+            NullLogger<ChromaprintAnalyzer>.Instance,
+            null!,
+            null!,
+            DatabaseTestHelpers.CreateTempSegmentDatabase(),
+            new PluginConfiguration
+            {
+                MinimumIntroDuration = 1,
+                MaximumFingerprintPointDifferences = 32,
+                InvertedIndexShift = shiftWindow,
+            });
+
+        var (left, right) = analyzer.CompareEpisodes(Guid.NewGuid(), lhs, Guid.NewGuid(), rhs);
+
+        if (expectsMatch)
+        {
+            Assert.True(left.Valid);
+            Assert.Equal(0, left.Start);
+            Assert.Equal(199 * ChromaprintConstants.SampleDuration, left.End);
+            Assert.Equal((left.Start, left.End), (right.Start, right.End));
+        }
+        else
+        {
+            Assert.False(left.Valid);
+            Assert.False(right.Valid);
+        }
+    }
+
+    [Fact]
+    public void CompareEpisodes_RebuildsCachedNearFilterWhenShiftWindowWidens()
+    {
+        // Offset by 8 so index 0 falls in a different NearBit bucket (value >> 3); reusing a
+        // cached shift-0 filter after widening to 8 would miss the match.
+        var lhsId = Guid.NewGuid();
+        var rhsId = Guid.NewGuid();
+        uint[] lhs = [.. Enumerable.Range(0, 200).Select(i => 0x100000u + ((uint)i * 0x1000u))];
+        uint[] rhs = [.. lhs.Select((point, i) => i == 0 ? point + 8u : point + 0x100u)];
+        var config = new PluginConfiguration
+        {
+            MinimumIntroDuration = 1,
+            MaximumFingerprintPointDifferences = 32,
+            InvertedIndexShift = 0,
+        };
+        var analyzer = new ChromaprintAnalyzer(
+            NullLogger<ChromaprintAnalyzer>.Instance,
+            null!,
+            null!,
+            DatabaseTestHelpers.CreateTempSegmentDatabase(),
+            config);
+
+        var (narrowLeft, narrowRight) = analyzer.CompareEpisodes(lhsId, lhs, rhsId, rhs);
+        Assert.False(narrowLeft.Valid);
+        Assert.False(narrowRight.Valid);
+
+        config.InvertedIndexShift = 8;
+        var (wideLeft, wideRight) = analyzer.CompareEpisodes(lhsId, lhs, rhsId, rhs);
+        Assert.True(wideLeft.Valid);
+        Assert.Equal(0, wideLeft.Start);
+        Assert.Equal(199 * ChromaprintConstants.SampleDuration, wideLeft.End);
+        Assert.Equal((wideLeft.Start, wideLeft.End), (wideRight.Start, wideRight.End));
+    }
+
     [Fact]
     public void CompareEpisodes_DoesNotMatchDigitalSilencePoint()
     {
