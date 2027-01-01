@@ -122,6 +122,7 @@ export type SupportBundle = {
 // Raw Jellyfin API response shapes (only the fields we actually read).
 export type JellyfinItemsResponse<T> = {
     Items?: T[];
+    TotalRecordCount?: number;
 };
 
 export type JellyfinLibraryItem = {

@@ -34,6 +34,41 @@ public class TestFFmpegService
         Assert.Equal(expectedMilliseconds, FFmpegService.ScanTimeoutMilliseconds(seconds));
     }
 
+    [Fact]
+    public async Task RunCapturedAsync_DetectsDemuxErrorAcrossReadSeamAndThrowsFromRunAsync()
+    {
+        // Place "Error during demuxing: " right across a 64 KiB boundary so a single-buffer scan
+        // would miss it.
+        var stderrFile = Path.Join(Path.GetTempPath(), "IntroSkipper.Tests." + Guid.NewGuid().ToString("N") + ".err");
+        var padding = new string('a', (64 * 1024) - 10);
+        await File.WriteAllTextAsync(stderrFile, padding + "Error during demuxing: I/O error\n");
+        var script = Path.Join(Path.GetTempPath(), "IntroSkipper.Tests." + Guid.NewGuid().ToString("N") + (OperatingSystem.IsWindows() ? ".cmd" : ".sh"));
+        if (OperatingSystem.IsWindows())
+        {
+            await File.WriteAllLinesAsync(script, ["@echo off", $"type \"{stderrFile}\" 1>&2", "exit /b 0"]);
+        }
+        else
+        {
+            await File.WriteAllLinesAsync(script, ["#!/bin/sh", $"cat '{stderrFile}' >&2", "exit 0"]);
+            File.SetUnixFileMode(script, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+        }
+
+        try
+        {
+            var runner = new FFmpegProcessRunner(NullLogger.Instance);
+            var capture = await runner.RunCapturedAsync(script, [], long.MaxValue, 0, 15_000);
+            Assert.Equal(0, capture.ExitCode);
+            Assert.True(capture.ReadBroke);
+
+            await Assert.ThrowsAsync<IOException>(() => runner.RunAsync(script, [], 15_000));
+        }
+        finally
+        {
+            File.Delete(stderrFile);
+            File.Delete(script);
+        }
+    }
+
     // Long enough for the helper to record its pid before the runner kills it; PowerShell starts slowly.
     private static readonly int HelperKillDelay = OperatingSystem.IsWindows() ? 2000 : 500;
 
