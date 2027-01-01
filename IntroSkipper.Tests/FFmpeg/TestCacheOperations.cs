@@ -1389,15 +1389,15 @@ public sealed class TestCacheOperations
     }
 
     /// <summary>
-    /// Video scans pass <c>-nostats</c> and <c>-export_side_data film_grain</c>; the raw keyframe
-    /// scan also drops frame side data before <c>showinfo</c> logs. Info queries omit <c>-nostats</c>.
+    /// Video scans pass <c>-nostats</c> and <c>-export_side_data film_grain</c>; the keyframe scans
+    /// also drop frame side data before <c>showinfo</c> logs. Info queries omit <c>-nostats</c>.
     /// </summary>
     [Theory]
     [InlineData("keyframes", true)]
     [InlineData("recap", false)]
     [InlineData("intervals", false)]
     [InlineData("legacy", false)]
-    [InlineData("keyframe times", false)]
+    [InlineData("keyframe times", true)]
     [InlineData("cut", false)]
     public async Task VideoScans_PassNostatsAndSkipFilmGrain(string scan, bool expectsSideDataDelete)
     {

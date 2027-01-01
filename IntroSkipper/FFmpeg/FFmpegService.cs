@@ -513,7 +513,7 @@ internal sealed partial class FFmpegService : IFFmpegService
                     .. KeyframeInput(codec, range.Start, episode.Path),
                     "-to", range.Duration.ToString(CultureInfo.InvariantCulture),
                     "-an", "-dn", "-sn",
-                    "-vf", KeyframeFilters(codec, showinfo.Name),
+                    "-vf", KeyframeFilters(codec, $"sidedata=mode=delete,{showinfo.Name}"),
                     "-f", "null", "-",
                 ];
             },
