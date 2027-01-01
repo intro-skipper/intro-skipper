@@ -81,6 +81,9 @@ internal sealed partial class FFmpegService : IFFmpegService
     // keyframe scan's pixels come from the base layer, so they stay the same.
     private static readonly string[] WithoutDolbyVisionMetadata = ["-bsf:v", "filter_units=remove_types=62"];
 
+    // Export film-grain parameters as side data instead of synthesizing grain onto decoded frames.
+    private static readonly string[] WithoutFilmGrain = ["-export_side_data", "film_grain"];
+
     // HEVC decoder errors of the wavefront path, which slice threads use: it trusts each slice
     // header's entry points, and a stream whose slice segments don't match them decodes as black
     // with exit 0. A slice-threaded scan that logs one is decoded again with frame threads
@@ -270,6 +273,7 @@ internal sealed partial class FFmpegService : IFFmpegService
         var blackframe = FilterInstance.Draw("blackframe");
         string[] args =
         [
+            .. WithoutFilmGrain,
             "-ss", range.Start.ToString(CultureInfo.InvariantCulture),
             "-i", episode.Path,
             "-to", range.Duration.ToString(CultureInfo.InvariantCulture),
@@ -352,7 +356,7 @@ internal sealed partial class FFmpegService : IFFmpegService
             .. KeyframeInput(codec, start, episode.Path),
             "-an", "-dn", "-sn",
             "-fps_mode", "passthrough", "-noautoscale",
-            "-vf", KeyframeFilters(codec, $"{(hardware.Length > 0 && stream?.PixelFormat == "yuv420p10le" ? "format=yuv420p10le," : string.Empty)}format=yuv420p,{showinfo.Name}=checksum=0"),
+            "-vf", KeyframeFilters(codec, $"{(hardware.Length > 0 && stream?.PixelFormat == "yuv420p10le" ? "format=yuv420p10le," : string.Empty)}format=yuv420p,sidedata=mode=delete,{showinfo.Name}=checksum=0"),
             "-f", "rawvideo", "-",
         ];
 
@@ -369,6 +373,7 @@ internal sealed partial class FFmpegService : IFFmpegService
     // stream (the one ffmpeg decodes, GetVideoStreamAsync) has the given codec.
     private static string[] KeyframeInput(string? codec, double start, string path) =>
     [
+        .. WithoutFilmGrain,
         "-skip_frame", "nokey",
         .. codec == "hevc" ? HevcKeyframeThreads : [],
         "-ss", start.ToString(CultureInfo.InvariantCulture),
@@ -387,6 +392,7 @@ internal sealed partial class FFmpegService : IFFmpegService
         var metadata = FilterInstance.Draw("metadata");
         string[] args =
         [
+            .. WithoutFilmGrain,
             "-ss", FormatSeconds(window.Start),
             "-t", FormatSeconds(window.Duration),
             "-i", episode.Path,
@@ -433,6 +439,7 @@ internal sealed partial class FFmpegService : IFFmpegService
         var minimumDuration = BlackInterval.MinimumDetectionDuration.ToString(CultureInfo.InvariantCulture);
         string[] args =
         [
+            .. WithoutFilmGrain,
             "-ss", range.Start.ToString(CultureInfo.InvariantCulture),
             "-skip_frame", "noref",
             "-i", episode.Path,
@@ -1253,9 +1260,10 @@ internal sealed partial class FFmpegService : IFFmpegService
     /// <param name="infoQuery"><see langword="true"/> for a version or help query, which takes no input and rejects <c>-threads</c>.</param>
     private static List<string> ProcessArgs(IReadOnlyList<string> args, string logLevel, bool infoQuery = false)
     {
-        var processArgs = new List<string>(args.Count + 5) { "-hide_banner" };
+        var processArgs = new List<string>(args.Count + 6) { "-hide_banner" };
         if (!infoQuery)
         {
+            processArgs.Add("-nostats");
             processArgs.Add("-threads");
             processArgs.Add((Plugin.Instance?.Configuration.ProcessThreads ?? 0).ToString(CultureInfo.InvariantCulture));
         }
