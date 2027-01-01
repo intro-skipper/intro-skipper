@@ -91,6 +91,142 @@ public class TestFFmpegService
                 () => runner.RunCapturedAsync(path, args, long.MaxValue, 0, Timeout.Infinite, cancellation.Token).WaitAsync(TimeSpan.FromSeconds(15)));
         });
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task RunStreamingAsync_ReturnsPromptlyWhenKillDoesNotEndProcess(bool cancel)
+    {
+        int? startedId = null;
+        var runner = new FFmpegProcessRunner(NullLogger.Instance)
+        {
+            KillWait = TimeSpan.FromMilliseconds(200),
+            KillProcess = process => startedId = process.Id,
+        };
+        var pidFile = Path.Join(Path.GetTempPath(), "IntroSkipper.Tests." + Guid.NewGuid().ToString("N") + ".pid");
+        var (processPath, args) = OperatingSystem.IsWindows()
+            ? ("powershell.exe", (string[])["-NoProfile", "-NonInteractive", "-Command", $"Set-Content -LiteralPath '{pidFile}' -Value $PID; Start-Sleep -Seconds 30"])
+            : ("/bin/sh", (string[])["-c", $"echo $$ > '{pidFile}'; sleep 30"]);
+
+        var fault = new InvalidOperationException("reader fault after abandoned kill");
+        var readerFaulted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var unobserved = false;
+        void Record(object? sender, UnobservedTaskExceptionEventArgs e) => unobserved |= e.Exception.InnerExceptions.Contains(fault);
+        TaskScheduler.UnobservedTaskException += Record;
+        try
+        {
+            using var cancellation = new CancellationTokenSource(cancel ? 200 : Timeout.Infinite);
+            var timeout = cancel ? Timeout.Infinite : 200;
+            var run = runner.RunStreamingAsync<int>(
+                processPath,
+                args,
+                async (stdout, stderr, _) =>
+                {
+                    await Task.WhenAll(stdout.CopyToAsync(Stream.Null), stderr.CopyToAsync(Stream.Null));
+                    readerFaulted.TrySetResult();
+                    throw fault;
+                },
+                timeout,
+                cancellation.Token);
+
+            if (cancel)
+            {
+                await Assert.ThrowsAnyAsync<OperationCanceledException>(() => run).WaitAsync(TimeSpan.FromSeconds(10));
+            }
+            else
+            {
+                await Assert.ThrowsAsync<TimeoutException>(() => run).WaitAsync(TimeSpan.FromSeconds(10));
+            }
+
+            if (startedId is { } id)
+            {
+                try
+                {
+                    using var helper = Process.GetProcessById(id);
+                    helper.Kill(entireProcessTree: true);
+                    await helper.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(5));
+                }
+                catch (Exception ex) when (ex is ArgumentException or InvalidOperationException)
+                {
+                }
+            }
+
+            if (File.Exists(pidFile) && int.TryParse((await File.ReadAllTextAsync(pidFile)).Trim(), CultureInfo.InvariantCulture, out var processId))
+            {
+                try
+                {
+                    using var helper = Process.GetProcessById(processId);
+                    helper.Kill(entireProcessTree: true);
+                    await helper.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(5));
+                }
+                catch (Exception ex) when (ex is ArgumentException or InvalidOperationException)
+                {
+                }
+            }
+
+            await readerFaulted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+            // The reader signals just before it throws, so collect until the fault has landed on
+            // its task and the finalizer had a chance to see it unobserved.
+            for (var i = 0; i < 20 && !unobserved; i++)
+            {
+                await Task.Delay(10);
+                GC.Collect();
+                GC.WaitForPendingFinalizers();
+            }
+        }
+        finally
+        {
+            TaskScheduler.UnobservedTaskException -= Record;
+            File.Delete(pidFile);
+        }
+
+        Assert.False(unobserved);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task RunStreamingAsync_BoundsReaderWhenProcessExitsBeforeReaderFinishes(bool cancel)
+    {
+        var runner = new FFmpegProcessRunner(NullLogger.Instance)
+        {
+            KillWait = TimeSpan.FromMilliseconds(200),
+        };
+        var (processPath, args) = OperatingSystem.IsWindows()
+            ? ("cmd.exe", (string[])["/c", "exit 0"])
+            : ("/bin/sh", (string[])["-c", "exit 0"]);
+        using var cancellation = new CancellationTokenSource(cancel ? 200 : Timeout.Infinite);
+        var releaseReader = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var timeout = cancel ? Timeout.Infinite : 200;
+
+        var run = runner.RunStreamingAsync<int>(
+            processPath,
+            args,
+            async (_, _, _) =>
+            {
+                await releaseReader.Task;
+                return 0;
+            },
+            timeout,
+            cancellation.Token);
+
+        try
+        {
+            if (cancel)
+            {
+                await Assert.ThrowsAnyAsync<OperationCanceledException>(() => run).WaitAsync(TimeSpan.FromSeconds(10));
+            }
+            else
+            {
+                await Assert.ThrowsAsync<TimeoutException>(() => run).WaitAsync(TimeSpan.FromSeconds(10));
+            }
+        }
+        finally
+        {
+            releaseReader.SetResult();
+        }
+    }
+
     // Runs a helper that records its pid and then sleeps for 30 s, and checks that the runner
     // killed it rather than waiting for it to finish.
     private static async Task AssertKillsSleepingProcessAsync(Func<FFmpegProcessRunner, string, string[], Task> run)
