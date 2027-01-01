@@ -23,6 +23,13 @@ internal sealed partial class FFmpegProcessRunner(ILogger logger)
     private readonly ILogger _logger = logger;
 
     /// <summary>
+    /// Gets the marker ffmpeg writes to stderr when its demuxer hits a read error, treats that point
+    /// as end-of-file and exits 0. Matched without a leading log context because ffmpeg omits the
+    /// context when another thread's line is unfinished.
+    /// </summary>
+    internal static ReadOnlySpan<byte> BrokenReadMarker => "Error during demuxing: "u8;
+
+    /// <summary>
     /// Runs a process to completion and returns its standard output.
     /// </summary>
     /// <param name="processPath">Executable to start.</param>
@@ -39,7 +46,12 @@ internal sealed partial class FFmpegProcessRunner(ILogger logger)
         CancellationToken cancellationToken = default)
     {
         using var ms = new MemoryStream();
-        await RunStreamingAsync(processPath, args, (stdout, stderr, kill) => DrainBothAsync(stdout, stderr, kill, ms, null, long.MaxValue), timeout, cancellationToken).ConfigureAwait(false);
+        var ((_, readBroke), _) = await RunStreamingAsync(processPath, args, (stdout, stderr, kill) => DrainBothAsync(stdout, stderr, kill, ms, null, long.MaxValue), timeout, cancellationToken).ConfigureAwait(false);
+        if (readBroke)
+        {
+            throw new IOException("ffmpeg reported an error while demuxing input");
+        }
+
         return ms.ToArray();
     }
 
@@ -68,11 +80,11 @@ internal sealed partial class FFmpegProcessRunner(ILogger logger)
     {
         using var stdout = new MemoryStream((int)Math.Clamp(expectedStdoutBytes, 0, Math.Min(maximumBytesPerStream, int.MaxValue)));
         using var stderr = new MemoryStream();
-        var (truncated, exitCode) = await RunStreamingAsync(processPath, args, (stdoutStream, stderrStream, kill) => DrainBothAsync(stdoutStream, stderrStream, kill, stdout, stderr, maximumBytesPerStream), timeout, cancellationToken).ConfigureAwait(false);
+        var ((truncated, readBroke), exitCode) = await RunStreamingAsync(processPath, args, (stdoutStream, stderrStream, kill) => DrainBothAsync(stdoutStream, stderrStream, kill, stdout, stderr, maximumBytesPerStream), timeout, cancellationToken).ConfigureAwait(false);
 
         // A decode is tens of megabytes: hand out the stream's own buffer instead of copying it.
         // Disposing a MemoryStream releases nothing, so the buffer stays valid after the return.
-        return new ProcessCapture(stdout.GetBuffer().AsMemory(0, (int)stdout.Length), Encoding.UTF8.GetString(stderr.GetBuffer(), 0, (int)stderr.Length), exitCode, truncated);
+        return new ProcessCapture(stdout.GetBuffer().AsMemory(0, (int)stdout.Length), Encoding.UTF8.GetString(stderr.GetBuffer(), 0, (int)stderr.Length), exitCode, truncated, readBroke);
     }
 
     /// <summary>
@@ -186,26 +198,42 @@ internal sealed partial class FFmpegProcessRunner(ILogger logger)
         }
     }
 
-    // Whether either stream crossed the limit.
-    private static async Task<bool> DrainBothAsync(Stream stdout, Stream stderr, Action kill, Stream stdoutSink, Stream? stderrSink, long maximumBytesPerStream)
+    // Whether either stream crossed the limit, and whether stderr logged a demux read error.
+    private static async Task<(bool Truncated, bool ReadBroke)> DrainBothAsync(Stream stdout, Stream stderr, Action kill, Stream stdoutSink, Stream? stderrSink, long maximumBytesPerStream)
     {
-        var stdoutTask = DrainAsync(stdout, stdoutSink, maximumBytesPerStream, kill);
-        var stderrTask = DrainAsync(stderr, stderrSink, maximumBytesPerStream, kill);
+        var stdoutTask = DrainAsync(stdout, stdoutSink, maximumBytesPerStream, kill, findsBrokenRead: false);
+        var stderrTask = DrainAsync(stderr, stderrSink, maximumBytesPerStream, kill, findsBrokenRead: true);
         await Task.WhenAll(stdoutTask, stderrTask).ConfigureAwait(false);
-        return await stdoutTask.ConfigureAwait(false) | await stderrTask.ConfigureAwait(false);
+        var (stdoutTruncated, _) = await stdoutTask.ConfigureAwait(false);
+        var (stderrTruncated, readBroke) = await stderrTask.ConfigureAwait(false);
+        return (stdoutTruncated | stderrTruncated, readBroke);
     }
 
     // Reads the stream to its end. Bytes go to the destination until the limit is crossed; then
     // onLimit runs once and the rest is read and dropped so the process can still exit. A stream
-    // without a destination is dropped uncounted.
-    private static async Task<bool> DrainAsync(Stream stream, Stream? destination, long limit, Action onLimit)
+    // without a destination is dropped uncounted. When findsBrokenRead is set, every byte (kept or
+    // dropped) is searched across read boundaries for BrokenReadMarker.
+    private static async Task<(bool Truncated, bool ReadBroke)> DrainAsync(Stream stream, Stream? destination, long limit, Action onLimit, bool findsBrokenRead)
     {
-        var buffer = new byte[64 * 1024];
+        var seam = findsBrokenRead ? BrokenReadMarker.Length - 1 : 0;
+        var buffer = new byte[seam + (64 * 1024)];
+        var carried = 0;
+        var readBroke = false;
         long total = 0;
         var truncated = false;
         int bytesRead;
-        while ((bytesRead = await stream.ReadAsync(buffer).ConfigureAwait(false)) > 0)
+        while ((bytesRead = await stream.ReadAsync(buffer.AsMemory(seam)).ConfigureAwait(false)) > 0)
         {
+            if (findsBrokenRead)
+            {
+                // The end of the bytes already searched stays in front of the next read, so a
+                // marker split across two reads is still found.
+                var unsearched = buffer.AsSpan(seam - carried, carried + bytesRead);
+                readBroke |= unsearched.IndexOf(BrokenReadMarker) >= 0;
+                carried = Math.Min(seam, unsearched.Length);
+                unsearched[^carried..].CopyTo(buffer.AsSpan(seam - carried));
+            }
+
             if (destination is null || truncated)
             {
                 continue;
@@ -219,10 +247,10 @@ internal sealed partial class FFmpegProcessRunner(ILogger logger)
                 continue;
             }
 
-            await destination.WriteAsync(buffer.AsMemory(0, bytesRead)).ConfigureAwait(false);
+            await destination.WriteAsync(buffer.AsMemory(seam, bytesRead)).ConfigureAwait(false);
         }
 
-        return truncated;
+        return (truncated, readBroke);
     }
 
     private void KillProcessTree(Process process)

@@ -1388,6 +1388,58 @@ public sealed class TestCacheOperations
         Assert.Equal(4, logger.Processes.Count(process => process.Contains("rawvideo", StringComparison.Ordinal)));
     }
 
+    /// <summary>
+    /// A demux error on standard error fails the scan and caches nothing even when ffmpeg exits 0,
+    /// without triggering the HEVC Dolby Vision retry.
+    /// </summary>
+    [Fact]
+    public async Task KeyframeScan_DemuxErrorFailsAndCachesNothing()
+    {
+        using var scope = new CachingPluginScope();
+        var log = PageLog(1000) + "[in#0 @ 0x1] Error during demuxing: I/O error\n";
+        using var ffmpeg = new FakeFfmpegScript(log, Frame, probe: ProbeLog("hevc", "yuv420p10le"));
+        var episode = FailedRunEpisode();
+        var logger = new ScanLogger();
+        var service = scope.CreateFFmpegService(logger);
+
+        await Assert.ThrowsAsync<IOException>(() => service.ScanKeyframesAsync(episode, scope.Config));
+        await Assert.ThrowsAsync<IOException>(() => service.ScanKeyframesAsync(episode, scope.Config));
+
+        Assert.Equal(2, logger.Processes.Count(process => process.Contains("rawvideo", StringComparison.Ordinal)));
+        Assert.DoesNotContain(logger.Processes, process => process.Contains("-bsf:v", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task CachedScan_DemuxErrorFailsAndCachesNothing()
+    {
+        using var scope = new CachingPluginScope();
+        const string Log = "[silencedetect @ 0x1] silence_start: 1.0\n[silencedetect @ 0x1] silence_end: 2.0\n[in#0 @ 0x1] Error during demuxing: I/O error\n";
+        using var ffmpeg = new FakeFfmpegScript(Log, []);
+        var episode = FailedRunEpisode();
+        var logger = new ScanLogger();
+        var service = scope.CreateFFmpegService(logger);
+
+        await Assert.ThrowsAsync<IOException>(() => service.DetectSilenceAsync(episode, new TimeRange(0, 30), AnalysisMode.Introduction, scope.Config));
+        await Assert.ThrowsAsync<IOException>(() => service.DetectSilenceAsync(episode, new TimeRange(0, 30), AnalysisMode.Introduction, scope.Config));
+
+        Assert.Equal(2, logger.Processes.Count(process => process.Contains("silencedetect", StringComparison.Ordinal)));
+    }
+
+    [Fact]
+    public async Task FingerprintAsync_DemuxErrorThrowsFingerprintExceptionAndCachesNothing()
+    {
+        using var scope = new CachingPluginScope();
+        using var ffmpeg = new FakeFfmpegScript("[in#0 @ 0x1] Error during demuxing: I/O error\n", [1, 2, 3, 4]);
+        var episode = new QueuedEpisode { EpisodeId = Guid.NewGuid(), Path = "episode.mkv", Duration = 300, IntroFingerprintEnd = 60 };
+        var logger = new ScanLogger();
+        var service = scope.CreateFFmpegService(logger);
+
+        await Assert.ThrowsAsync<FingerprintException>(() => service.FingerprintAsync(episode, AnalysisMode.Introduction));
+        await Assert.ThrowsAsync<FingerprintException>(() => service.FingerprintAsync(episode, AnalysisMode.Introduction));
+
+        Assert.Equal(2, logger.Processes.Count(process => process.Contains("chromaprint", StringComparison.Ordinal)));
+    }
+
     private static QueuedEpisode FailedRunEpisode() => new() { EpisodeId = Guid.NewGuid(), Path = "episode.mkv", Duration = 330, CreditsFingerprintStart = 5, CreditsFingerprintEnd = 35 };
 
     private static Task RunScan(FFmpegService service, string scan, QueuedEpisode episode, PluginConfiguration config) => scan switch
