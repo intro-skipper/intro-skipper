@@ -71,6 +71,8 @@ internal sealed partial class FFmpegService : IFFmpegService
     // and video of the same time: ffmpeg's muxer holds a sparse stream back by up to 10 s.
     private const double SubtitleHeadListMargin = 15;
 
+    private static readonly string[] VideoScanOutput = ["-an", "-dn", "-sn", "-filter_threads", "2"];
+
     // A keyframe-only decode with frame threads runs one keyframe at a time once keyframes sit
     // further apart than the frame-thread window, as they do in episodes. x265 codes HEVC with
     // wavefronts by default, and slice threads decode a keyframe's wavefront rows on several
@@ -273,7 +275,7 @@ internal sealed partial class FFmpegService : IFFmpegService
             "-ss", range.Start.ToString(CultureInfo.InvariantCulture),
             "-i", episode.Path,
             "-to", range.Duration.ToString(CultureInfo.InvariantCulture),
-            "-an", "-dn", "-sn",
+            .. VideoScanOutput,
             "-vf", $"{blackframe.Name}=amount={amount}:threshold={config.BlackFrameThreshold}",
             "-f", "null", "-",
         ];
@@ -350,19 +352,30 @@ internal sealed partial class FFmpegService : IFFmpegService
         [
             .. hardware,
             .. KeyframeInput(codec, start, episode.Path),
-            "-an", "-dn", "-sn",
+            .. VideoScanOutput,
             "-fps_mode", "passthrough", "-noautoscale",
             "-vf", KeyframeFilters(codec, $"{(hardware.Length > 0 && stream?.PixelFormat == "yuv420p10le" ? "format=yuv420p10le," : string.Empty)}format=yuv420p,{showinfo.Name}=checksum=0"),
             "-f", "rawvideo", "-",
         ];
 
         Task<((KeyframePage[] Pages, bool SliceStructureError) Output, int ExitCode)> RunRawPagePipeAsync(IReadOnlyList<string> arguments)
-            => _processRunner.RunStreamingAsync(
+            => RunCheckedRawPagePipeAsync(arguments);
+
+        async Task<((KeyframePage[] Pages, bool SliceStructureError) Output, int ExitCode)> RunCheckedRawPagePipeAsync(IReadOnlyList<string> arguments)
+        {
+            var ((readPages, hasSliceStructureError, readBroke), exitCode) = await _processRunner.RunStreamingAsync(
                 FFmpegPath,
                 ProcessArgs(arguments, "info"),
                 (stdout, stderr, kill) => RawPageReader.ReadAsync(stdout, stderr, kill, config.BlackFrameThreshold, showinfo),
                 ScanTimeout(),
-                cancellationToken);
+                cancellationToken).ConfigureAwait(false);
+            if (readBroke)
+            {
+                throw new IOException("ffmpeg reported an error while demuxing input");
+            }
+
+            return ((readPages, hasSliceStructureError), exitCode);
+        }
     }
 
     // The input of a keyframe-only decode of path from start, for a file whose mapped video
@@ -390,7 +403,7 @@ internal sealed partial class FFmpegService : IFFmpegService
             "-ss", FormatSeconds(window.Start),
             "-t", FormatSeconds(window.Duration),
             "-i", episode.Path,
-            "-an", "-dn", "-sn",
+            .. VideoScanOutput,
             "-vf", $"{KeyframeVisualFilters},{metadata.Name}=print",
             "-f", "null", "-",
         ];
@@ -406,9 +419,9 @@ internal sealed partial class FFmpegService : IFFmpegService
             return null;
         }
 
-        if (capture.Truncated || capture.ExitCode != 0)
+        if (capture.Truncated || capture.ExitCode != 0 || capture.ReadBroke)
         {
-            LogCutWindowUnusable(episode.Name, capture.ExitCode, capture.Truncated);
+            LogCutWindowUnusable(episode.Name, capture.ExitCode, capture.Truncated, capture.ReadBroke);
             return null;
         }
 
@@ -422,8 +435,8 @@ internal sealed partial class FFmpegService : IFFmpegService
     [LoggerMessage(Level = LogLevel.Debug, Message = "Cut window of {Episode} could not be decoded")]
     private partial void LogCutWindowFailed(Exception ex, string episode);
 
-    [LoggerMessage(Level = LogLevel.Debug, Message = "Cut window of {Episode} unusable: ffmpeg exited with code {ExitCode}, output truncated at the byte cap: {Truncated}")]
-    private partial void LogCutWindowUnusable(string episode, int exitCode, bool truncated);
+    [LoggerMessage(Level = LogLevel.Debug, Message = "Cut window of {Episode} unusable: ffmpeg exited with code {ExitCode}, output truncated at the byte cap: {Truncated}, demux read broke: {ReadBroke}")]
+    private partial void LogCutWindowUnusable(string episode, int exitCode, bool truncated, bool readBroke);
 
     /// <inheritdoc/>
     public async Task<BlackInterval[]> DetectBlackIntervalsAsync(QueuedEpisode episode, TimeRange range, int minimum, PluginConfiguration config, CancellationToken cancellationToken = default)
@@ -437,7 +450,7 @@ internal sealed partial class FFmpegService : IFFmpegService
             "-skip_frame", "noref",
             "-i", episode.Path,
             "-to", range.Duration.ToString(CultureInfo.InvariantCulture),
-            "-an", "-dn", "-sn",
+            .. VideoScanOutput,
             "-vf", $"blackdetect=d={minimumDuration}:pix_th={pixelThreshold}:pic_th={pictureRatioThreshold}",
             "-f", "null", "-",
         ];
@@ -505,7 +518,7 @@ internal sealed partial class FFmpegService : IFFmpegService
                 [
                     .. KeyframeInput(codec, range.Start, episode.Path),
                     "-to", range.Duration.ToString(CultureInfo.InvariantCulture),
-                    "-an", "-dn", "-sn",
+                    .. VideoScanOutput,
                     "-vf", KeyframeFilters(codec, showinfo.Name),
                     "-f", "null", "-",
                 ];
@@ -585,6 +598,11 @@ internal sealed partial class FFmpegService : IFFmpegService
         async Task<(string Output, int ExitCode)> RunScanAsync(IReadOnlyList<string> scanArguments)
         {
             var capture = await _processRunner.RunCapturedAsync(FFmpegPath, ProcessArgs(scanArguments, "info"), long.MaxValue, expectedStdoutBytes: 0, ScanTimeout(), cancellationToken).ConfigureAwait(false);
+            if (capture.ReadBroke)
+            {
+                throw new IOException("ffmpeg reported an error while demuxing input");
+            }
+
             return (capture.Stderr, capture.ExitCode);
         }
     }
@@ -1107,9 +1125,9 @@ internal sealed partial class FFmpegService : IFFmpegService
         try
         {
             var capture = await _processRunner.RunCapturedAsync(FFmpegPath, ProcessArgs(args, "warning"), SubtitleLogMaximumBytes, expectedStdoutBytes: 0, ScanTimeout(), cancellationToken).ConfigureAwait(false);
-            if (capture.Truncated || capture.ExitCode != 0)
+            if (capture.Truncated || capture.ExitCode != 0 || capture.ReadBroke)
             {
-                LogSubtitleRunUnusable(files, capture.ExitCode, capture.Truncated);
+                LogSubtitleRunUnusable(files, capture.ExitCode, capture.Truncated, capture.ReadBroke);
                 ran = false;
             }
         }
@@ -1181,8 +1199,8 @@ internal sealed partial class FFmpegService : IFFmpegService
     [LoggerMessage(Level = LogLevel.Debug, Message = "Could not read embedded chapters from {File}")]
     private partial void LogEmbeddedChapterProbeFailed(Exception ex, string file);
 
-    [LoggerMessage(Level = LogLevel.Debug, Message = "Subtitle extraction from {Files} incomplete: ffmpeg exited with code {ExitCode}, log truncated at the byte cap: {Truncated}")]
-    private partial void LogSubtitleRunUnusable(string files, int exitCode, bool truncated);
+    [LoggerMessage(Level = LogLevel.Debug, Message = "Subtitle extraction from {Files} incomplete: ffmpeg exited with code {ExitCode}, log truncated at the byte cap: {Truncated}, demux read broke: {ReadBroke}")]
+    private partial void LogSubtitleRunUnusable(string files, int exitCode, bool truncated, bool readBroke);
 
     [LoggerMessage(Level = LogLevel.Debug, Message = "Subtitle stream {Stream} of {File} reached the {Limit} byte cap")]
     private partial void LogSubtitleStreamTruncated(string file, int stream, long limit);
@@ -1488,6 +1506,10 @@ internal sealed partial class FFmpegService : IFFmpegService
         catch (TimeoutException ex)
         {
             throw new FingerprintException("chromaprint fingerprinting timed out", ex);
+        }
+        catch (IOException ex)
+        {
+            throw new FingerprintException("chromaprint fingerprinting failed during demuxing", ex);
         }
 
         if (rawPoints.Length == 0 || rawPoints.Length % 4 != 0)

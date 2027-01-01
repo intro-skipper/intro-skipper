@@ -102,6 +102,38 @@ public class TestAudioFingerprinting
         Assert.Equal(fromAudio, fromMuxed);
     }
 
+    /// <summary>
+    /// Digital silence produces the same Chromaprint point (<c>0x256df977</c>) in every file,
+    /// so two silent clips must not match as shared audio.
+    /// </summary>
+    [FactSkipFFmpegTests]
+    public async Task CompareEpisodes_TwoSilentClips_ProduceNoMatch()
+    {
+        using var directory = new TempDirectory();
+        var first = directory.Join("silence-a.mkv");
+        var second = directory.Join("silence-b.mkv");
+        var runner = new FFmpegProcessRunner(NullLogger.Instance);
+        await runner.RunAsync(
+            "ffmpeg",
+            ["-y", "-v", "error", "-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo:d=30", "-c:a", "flac", first]);
+        await runner.RunAsync(
+            "ffmpeg",
+            ["-y", "-v", "error", "-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo:d=30", "-c:a", "flac", second]);
+
+        var ffmpegService = CreateFFmpegService();
+        var lhs = new QueuedEpisode { EpisodeId = Guid.NewGuid(), Path = first, IntroFingerprintEnd = 30 };
+        var rhs = new QueuedEpisode { EpisodeId = Guid.NewGuid(), Path = second, IntroFingerprintEnd = 30 };
+        var lhsPoints = await ffmpegService.FingerprintAsync(lhs, AnalysisMode.Introduction);
+        var rhsPoints = await ffmpegService.FingerprintAsync(rhs, AnalysisMode.Introduction);
+
+        Assert.NotEmpty(lhsPoints);
+        Assert.All(lhsPoints, point => Assert.Equal(0x256df977u, point));
+
+        var (left, right) = CreateChromaprintAnalyzer().CompareEpisodes(lhs.EpisodeId, lhsPoints, rhs.EpisodeId, rhsPoints);
+        Assert.False(left.Valid);
+        Assert.False(right.Valid);
+    }
+
     [FactSkipFFmpegTests]
     public async Task TestIntroDetection()
     {
