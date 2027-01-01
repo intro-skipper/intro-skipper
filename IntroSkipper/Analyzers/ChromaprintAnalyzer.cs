@@ -5,6 +5,7 @@
 // SPDX-FileCopyrightText: 2026 mani
 // SPDX-License-Identifier: GPL-3.0-only
 
+using System.Collections;
 using System.Numerics;
 using IntroSkipper.Analyzers.Credits;
 using IntroSkipper.Configuration;
@@ -63,6 +64,11 @@ internal sealed partial class ChromaprintAnalyzer(
     // A shared region that starts this close to the start of its fingerprint starts at 0.
     private const double StartSnapSeconds = 5;
 
+    // 65,536-bit near-point filter (8 KiB per fingerprint). Larger shift windows bypass the filter
+    // because marking every offset would saturate it.
+    private const int NearBitCount = 1 << 16;
+    private const int NearFilterMaximumShift = 32;
+
     private readonly PluginConfiguration _config = configuration ?? Plugin.Instance?.Configuration ?? new PluginConfiguration();
     private readonly ILogger<ChromaprintAnalyzer> _logger = logger;
     private readonly IFFmpegService _ffmpegService = ffmpegService;
@@ -71,7 +77,7 @@ internal sealed partial class ChromaprintAnalyzer(
     private readonly bool _applyLocalConsensus = applyLocalConsensus;
     private readonly IReadOnlyDictionary<Guid, IReadOnlyList<double>>? _hardBoundaries = hardBoundaries;
     private readonly bool _derivesPreview = derivesPreview;
-    private readonly Dictionary<Guid, Dictionary<uint, int>> _invertedIndexCache = [];
+    private readonly Dictionary<Guid, InvertedIndex> _invertedIndexCache = [];
 
     // Per-episode recap inputs, reused across every pair the episode takes part in: the
     // boundary is a segment read and the frames an ffmpeg scan, both inside the O(n^2) loop.
@@ -966,16 +972,25 @@ internal sealed partial class ChromaprintAnalyzer(
         var lhsIndex = CreateInvertedIndex(lhsId, lhsPoints);
         var rhsIndex = CreateInvertedIndex(rhsId, rhsPoints);
         var indexShifts = new HashSet<int>();
+        var shiftWindow = _config.InvertedIndexShift;
 
-        // For all audio points in the left episode, check if the right episode has a point which matches exactly.
-        // If an exact match is found, calculate the shift that must be used to align the points.
-        foreach (var (originalPoint, lhsPosition) in lhsIndex)
+        if (shiftWindow >= 0)
         {
-            for (var i = -1 * _config.InvertedIndexShift; i <= _config.InvertedIndexShift; i++)
+            // For all audio points in the left episode, check if the right episode has a point which matches within InvertedIndexShift.
+            // If a match is found, calculate the shift that must be used to align the points.
+            foreach (var (originalPoint, lhsPosition) in lhsIndex.Positions)
             {
-                if (rhsIndex.TryGetValue((uint)(originalPoint + i), out var rhsPosition))
+                if (rhsIndex.Near is { } near && !near[NearBit(originalPoint)])
                 {
-                    indexShifts.Add(rhsPosition - lhsPosition);
+                    continue;
+                }
+
+                for (var i = -shiftWindow; i <= shiftWindow; i++)
+                {
+                    if (rhsIndex.Positions.TryGetValue(unchecked((uint)(originalPoint + i)), out var rhsPosition))
+                    {
+                        indexShifts.Add(rhsPosition - lhsPosition);
+                    }
                 }
             }
         }
@@ -1110,32 +1125,54 @@ internal sealed partial class ChromaprintAnalyzer(
     }
 
     /// <summary>
-    /// Transforms a Chromaprint into an inverted index of fingerprint points to the last index it appeared at.
+    /// Transforms a Chromaprint into an inverted index of fingerprint points to the last index it appeared at,
+    /// paired with a near-point bit filter covering <see cref="PluginConfiguration.InvertedIndexShift"/>.
     /// </summary>
     /// <param name="id">Episode ID.</param>
     /// <param name="fingerprint">Chromaprint fingerprint.</param>
     /// <returns>Inverted index.</returns>
-    private Dictionary<uint, int> CreateInvertedIndex(Guid id, uint[] fingerprint)
+    private InvertedIndex CreateInvertedIndex(Guid id, uint[] fingerprint)
     {
         if (_invertedIndexCache.TryGetValue(id, out var cached))
         {
             return cached;
         }
 
-        var invIndex = new Dictionary<uint, int>();
+        var positions = new Dictionary<uint, int>(fingerprint.Length);
+        var shiftWindow = _config.InvertedIndexShift;
+        var near = shiftWindow is >= 0 and <= NearFilterMaximumShift ? new BitArray(NearBitCount) : null;
 
-        for (int i = 0; i < fingerprint.Length; i++)
+        for (var i = 0; i < fingerprint.Length; i++)
         {
             // Get the current point.
             var point = fingerprint[i];
 
-            // Append the current sample's timecode to the collection for this point.
-            invIndex[point] = i;
+            if (!positions.TryAdd(point, i))
+            {
+                // Keep the last index where the point appeared.
+                positions[point] = i;
+            }
+            else if (near is not null)
+            {
+                for (var offset = -shiftWindow; offset <= shiftWindow; offset++)
+                {
+                    near[NearBit(unchecked((uint)(point + offset)))] = true;
+                }
+            }
         }
 
-        _invertedIndexCache[id] = invIndex;
+        var index = new InvertedIndex(positions, near);
+        _invertedIndexCache[id] = index;
 
-        return invIndex;
+        return index;
+    }
+
+    // A value's bit in InvertedIndex.Near. The 8 values that differ only in their last 3 bits share
+    // a bit, so the values within InvertedIndexShift of a point set only a few bits.
+    private static int NearBit(uint value)
+    {
+        var block = value >> 3;
+        return (int)((block ^ (block >> 13)) & (NearBitCount - 1));
     }
 
     [LoggerMessage(Level = LogLevel.Debug, Message = "Caught fingerprint error for \"{Path}\"")]
@@ -1160,6 +1197,8 @@ internal sealed partial class ChromaprintAnalyzer(
     private partial void LogCreditsEndedBeforeSharedPreview(Guid episode, double sharedEnd, double end, int votes);
 
     private readonly record struct ConsensusRangeKey(Guid EpisodeId, long StartSecond, long EndSecond);
+
+    private sealed record InvertedIndex(Dictionary<uint, int> Positions, BitArray? Near);
 }
 
 /// <summary>

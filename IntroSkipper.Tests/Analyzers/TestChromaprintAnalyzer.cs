@@ -232,4 +232,60 @@ public class TestChromaprintAnalyzer
         Assert.Equal((0.0, 260.0), (left.Start, left.End));
         Assert.Equal((0.0, 261.0), (right.Start, right.End));
     }
+
+    // Covers exact matches, every offset within InvertedIndexShift, unsigned wrap-around at 0 and
+    // uint.MaxValue, and offsets just outside the window so the near-point bit filter never drops
+    // a valid shift.
+    [Theory]
+    [InlineData(2, 0x100000u, 0, true)]
+    [InlineData(2, 0x100000u, 1, true)]
+    [InlineData(2, 0x100000u, 2, true)]
+    [InlineData(2, 0x100000u, -1, true)]
+    [InlineData(2, 0x100000u, -2, true)]
+    [InlineData(2, 0x100000u, 3, false)]
+    [InlineData(2, 0x100000u, -3, false)]
+    [InlineData(2, 0u, -1, true)]
+    [InlineData(2, 0u, -2, true)]
+    [InlineData(2, 0u, -3, false)]
+    [InlineData(2, uint.MaxValue, 1, true)]
+    [InlineData(2, uint.MaxValue, 2, true)]
+    [InlineData(2, uint.MaxValue, 3, false)]
+    [InlineData(0, 0x100000u, 0, true)]
+    [InlineData(0, 0x100000u, 1, false)]
+    [InlineData(0, 0x100000u, -1, false)]
+    public void CompareEpisodes_NearFilterMatchesValuesWithinShiftIncludingWrapAround(
+        int shiftWindow,
+        uint lhsBase,
+        int rhsDelta,
+        bool expectsMatch)
+    {
+        var lhs = Enumerable.Range(0, 200).Select(i => i == 0 ? lhsBase : unchecked(0x100000u + ((uint)i * 0x1000u))).ToArray();
+        var rhs = lhs.Select((point, i) => i == 0 ? unchecked((uint)(lhsBase + rhsDelta)) : unchecked(point + 0x100u)).ToArray();
+        var analyzer = new ChromaprintAnalyzer(
+            NullLogger<ChromaprintAnalyzer>.Instance,
+            null!,
+            null!,
+            DatabaseTestHelpers.CreateTempSegmentDatabase(),
+            new PluginConfiguration
+            {
+                MinimumIntroDuration = 1,
+                MaximumFingerprintPointDifferences = 32,
+                InvertedIndexShift = shiftWindow,
+            });
+
+        var (left, right) = analyzer.CompareEpisodes(Guid.NewGuid(), lhs, Guid.NewGuid(), rhs);
+
+        if (expectsMatch)
+        {
+            Assert.True(left.Valid);
+            Assert.Equal(0, left.Start);
+            Assert.Equal(199 * ChromaprintConstants.SampleDuration, left.End);
+            Assert.Equal((left.Start, left.End), (right.Start, right.End));
+        }
+        else
+        {
+            Assert.False(left.Valid);
+            Assert.False(right.Valid);
+        }
+    }
 }
