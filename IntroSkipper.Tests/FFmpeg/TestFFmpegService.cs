@@ -91,15 +91,15 @@ public class TestFFmpegService
                     throw fault;
                 },
                 timeout,
-                cancellation.Token).WaitAsync(TimeSpan.FromSeconds(10));
+                cancellation.Token);
 
             if (cancel)
             {
-                await Assert.ThrowsAnyAsync<OperationCanceledException>(() => run);
+                await Assert.ThrowsAnyAsync<OperationCanceledException>(() => run).WaitAsync(TimeSpan.FromSeconds(10));
             }
             else
             {
-                await Assert.ThrowsAsync<TimeoutException>(() => run);
+                await Assert.ThrowsAsync<TimeoutException>(() => run).WaitAsync(TimeSpan.FromSeconds(10));
             }
 
             if (startedId is { } id)
@@ -129,8 +129,15 @@ public class TestFFmpegService
             }
 
             await readerFaulted.Task.WaitAsync(TimeSpan.FromSeconds(5));
-            GC.Collect();
-            GC.WaitForPendingFinalizers();
+
+            // The reader signals just before it throws, so collect until the fault has landed on
+            // its task and the finalizer had a chance to see it unobserved.
+            for (var i = 0; i < 20 && !unobserved; i++)
+            {
+                await Task.Delay(10);
+                GC.Collect();
+                GC.WaitForPendingFinalizers();
+            }
         }
         finally
         {
@@ -166,17 +173,17 @@ public class TestFFmpegService
                 return 0;
             },
             timeout,
-            cancellation.Token).WaitAsync(TimeSpan.FromSeconds(10));
+            cancellation.Token);
 
         try
         {
             if (cancel)
             {
-                await Assert.ThrowsAnyAsync<OperationCanceledException>(() => run);
+                await Assert.ThrowsAnyAsync<OperationCanceledException>(() => run).WaitAsync(TimeSpan.FromSeconds(10));
             }
             else
             {
-                await Assert.ThrowsAsync<TimeoutException>(() => run);
+                await Assert.ThrowsAsync<TimeoutException>(() => run).WaitAsync(TimeSpan.FromSeconds(10));
             }
         }
         finally

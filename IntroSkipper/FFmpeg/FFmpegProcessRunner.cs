@@ -41,8 +41,8 @@ internal sealed partial class FFmpegProcessRunner(ILogger logger)
     /// <param name="timeout">Milliseconds to wait for the process to exit before killing it.</param>
     /// <param name="cancellationToken">Cancels the wait and kills the process.</param>
     /// <returns>The raw bytes of standard output.</returns>
-    /// <exception cref="TimeoutException">The process did not exit within <paramref name="timeout"/> and was killed.</exception>
-    /// <exception cref="OperationCanceledException"><paramref name="cancellationToken"/> was canceled; the process has been killed.</exception>
+    /// <exception cref="TimeoutException">The process did not exit within <paramref name="timeout"/> and was killed; the call waits at most <see cref="KillWait"/> more for it to exit and close its output.</exception>
+    /// <exception cref="OperationCanceledException"><paramref name="cancellationToken"/> was canceled and the process was killed; the call waits at most <see cref="KillWait"/> more for it to exit and close its output.</exception>
     public async Task<byte[]> RunAsync(
         string processPath,
         IReadOnlyList<string> args,
@@ -67,8 +67,8 @@ internal sealed partial class FFmpegProcessRunner(ILogger logger)
     /// <param name="timeout">Milliseconds to wait for the process to exit before killing it, or <see cref="Timeout.Infinite"/>.</param>
     /// <param name="cancellationToken">Cancels the wait and kills the process.</param>
     /// <returns>Both streams, the exit code and whether a stream was cut.</returns>
-    /// <exception cref="TimeoutException">The process did not exit within <paramref name="timeout"/> and was killed.</exception>
-    /// <exception cref="OperationCanceledException"><paramref name="cancellationToken"/> was canceled; the process has been killed.</exception>
+    /// <exception cref="TimeoutException">The process did not exit within <paramref name="timeout"/> and was killed; the call waits at most <see cref="KillWait"/> more for it to exit and close its output.</exception>
+    /// <exception cref="OperationCanceledException"><paramref name="cancellationToken"/> was canceled and the process was killed; the call waits at most <see cref="KillWait"/> more for it to exit and close its output.</exception>
     public async Task<ProcessCapture> RunCapturedAsync(
         string processPath,
         IReadOnlyList<string> args,
@@ -98,8 +98,8 @@ internal sealed partial class FFmpegProcessRunner(ILogger logger)
     /// <param name="timeout">Milliseconds to wait for the process to exit before killing it, or <see cref="Timeout.Infinite"/>.</param>
     /// <param name="cancellationToken">Cancels the wait and kills the process.</param>
     /// <returns>What <paramref name="readOutput"/> returned, and the exit code.</returns>
-    /// <exception cref="TimeoutException">The process did not exit within <paramref name="timeout"/> and was killed.</exception>
-    /// <exception cref="OperationCanceledException"><paramref name="cancellationToken"/> was canceled; the process has been killed.</exception>
+    /// <exception cref="TimeoutException">The process did not exit within <paramref name="timeout"/> and was killed; the call waits at most <see cref="KillWait"/> more for it to exit and close its output.</exception>
+    /// <exception cref="OperationCanceledException"><paramref name="cancellationToken"/> was canceled and the process was killed; the call waits at most <see cref="KillWait"/> more for it to exit and close its output.</exception>
     public async Task<(T Output, int ExitCode)> RunStreamingAsync<T>(
         string processPath,
         IReadOnlyList<string> args,
@@ -176,10 +176,7 @@ internal sealed partial class FFmpegProcessRunner(ILogger logger)
                         CancellationToken.None,
                         TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously,
                         TaskScheduler.Default);
-                    if (timedOut)
-                    {
-                        LogFfmpegDidNotExitAfterKill(_logger, (int)KillWait.TotalMilliseconds);
-                    }
+                    LogFfmpegDidNotExitAfterKill(_logger, (int)KillWait.TotalMilliseconds);
 
                     cancellationToken.ThrowIfCancellationRequested();
                     if (timedOut)
