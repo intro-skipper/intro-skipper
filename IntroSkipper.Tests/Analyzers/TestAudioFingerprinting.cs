@@ -63,6 +63,45 @@ public class TestAudioFingerprinting
         Assert.Equal(expected, actual);
     }
 
+    /// <summary>
+    /// Seeking to 0 lands on the first video keyframe and drops audio stored before it.
+    /// When fingerprinting from the start of a file whose video starts after its audio,
+    /// the fingerprint must match an audio-only copy of the same track.
+    /// </summary>
+    [FactSkipFFmpegTests]
+    public async Task FingerprintAsync_FromZero_KeepsAudioBeforeFirstVideoKeyframe()
+    {
+        using var directory = new TempDirectory();
+        var muxed = directory.Join("late-video.mkv");
+        var audioOnly = directory.Join("audio-only.mkv");
+        var runner = new FFmpegProcessRunner(NullLogger.Instance);
+        await runner.RunAsync(
+            "ffmpeg",
+            [
+                "-y", "-v", "error",
+                "-i", "../../../audio/big_buck_bunny_intro.mp3",
+                "-itsoffset", "0.25",
+                "-f", "lavfi", "-i", "testsrc2=s=64x36:r=25:d=10",
+                "-map", "0:a", "-map", "1:v",
+                "-c:a", "flac",
+                "-c:v", "libx264", "-g", "25",
+                "-shortest",
+                muxed,
+            ]);
+        await runner.RunAsync("ffmpeg", ["-y", "-v", "error", "-i", muxed, "-vn", "-c:a", "copy", audioOnly]);
+
+        var ffmpegService = CreateFFmpegService();
+        var fromMuxed = await ffmpegService.FingerprintAsync(
+            new QueuedEpisode { EpisodeId = Guid.NewGuid(), Path = muxed, IntroFingerprintEnd = 10 },
+            AnalysisMode.Introduction);
+        var fromAudio = await ffmpegService.FingerprintAsync(
+            new QueuedEpisode { EpisodeId = Guid.NewGuid(), Path = audioOnly, IntroFingerprintEnd = 10 },
+            AnalysisMode.Introduction);
+
+        Assert.NotEmpty(fromAudio);
+        Assert.Equal(fromAudio, fromMuxed);
+    }
+
     [FactSkipFFmpegTests]
     public async Task TestIntroDetection()
     {

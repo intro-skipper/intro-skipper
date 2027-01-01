@@ -1448,12 +1448,19 @@ internal sealed partial class FFmpegService : IFFmpegService
 
         LogFingerprinting(_logger, start, end, episode.Path, episode.EpisodeId);
 
-        var args = new List<string>
+        // A seek to 0 lands on the first video keyframe and drops audio stored before it.
+        var args = new List<string>();
+        if (start > 0)
         {
-            "-ss", start.ToString(CultureInfo.InvariantCulture),
+            args.Add("-ss");
+            args.Add(start.ToString(CultureInfo.InvariantCulture));
+        }
+
+        args.AddRange(
+        [
             "-i", episode.Path,
             "-to", (end - start).ToString(CultureInfo.InvariantCulture),
-        };
+        ]);
 
         if (streamSelection?.StreamIndex is int streamIndex)
         {

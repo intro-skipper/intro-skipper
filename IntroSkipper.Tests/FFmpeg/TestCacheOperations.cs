@@ -1388,6 +1388,41 @@ public sealed class TestCacheOperations
         Assert.Equal(4, logger.Processes.Count(process => process.Contains("rawvideo", StringComparison.Ordinal)));
     }
 
+    /// <summary>
+    /// Fingerprinting from 0 omits <c>-ss</c> so ffmpeg reads from the first audio packet instead of
+    /// seeking to the first video keyframe; non-zero starts keep <c>-ss</c>.
+    /// </summary>
+    [Theory]
+    [InlineData(AnalysisMode.Introduction, 0.0, 30.0, false)]
+    [InlineData(AnalysisMode.Credits, 100.0, 200.0, true)]
+    public async Task FingerprintAsync_OmitsSeekOnlyWhenStartingAtZero(AnalysisMode mode, double start, double end, bool expectsSeek)
+    {
+        using var scope = new CachingPluginScope();
+        using var ffmpeg = new FakeFfmpegScript(string.Empty, [1, 2, 3, 4]);
+        var logger = new ScanLogger();
+        var episode = new QueuedEpisode
+        {
+            EpisodeId = Guid.NewGuid(),
+            Path = "episode.mkv",
+            Duration = 300,
+            IntroFingerprintEnd = mode == AnalysisMode.Introduction ? end : 60,
+            CreditsFingerprintStart = mode == AnalysisMode.Credits ? start : 100,
+            CreditsFingerprintEnd = mode == AnalysisMode.Credits ? end : 200,
+        };
+
+        await scope.CreateFFmpegService(logger).FingerprintAsync(episode, mode);
+
+        var run = Assert.Single(logger.Processes, process => process.Contains("chromaprint", StringComparison.Ordinal));
+        if (expectsSeek)
+        {
+            Assert.Contains($"-ss {start.ToString(System.Globalization.CultureInfo.InvariantCulture)} -i ", run, StringComparison.Ordinal);
+        }
+        else
+        {
+            Assert.DoesNotContain("-ss ", run, StringComparison.Ordinal);
+        }
+    }
+
     private static QueuedEpisode FailedRunEpisode() => new() { EpisodeId = Guid.NewGuid(), Path = "episode.mkv", Duration = 330, CreditsFingerprintStart = 5, CreditsFingerprintEnd = 35 };
 
     private static Task RunScan(FFmpegService service, string scan, QueuedEpisode episode, PluginConfiguration config) => scan switch
