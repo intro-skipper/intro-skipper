@@ -44,9 +44,9 @@ internal static partial class RawPageReader
     /// <param name="kill">Kills ffmpeg, which ends both streams.</param>
     /// <param name="threshold">The luma under which a pixel counts as black.</param>
     /// <param name="showinfo">The scan's showinfo instance. Only lines it logged count, so its name must be one the file cannot know.</param>
-    /// <returns>The pages read, and whether the log held one of <see cref="FFmpegService.SliceStructureErrors"/>. A run that fails on a frame boundary, a nonzero exit included, gives the pages read so far.</returns>
+    /// <returns>The pages read, whether the log held one of <see cref="FFmpegService.SliceStructureErrors"/>, and whether the log held <see cref="FFmpegProcessRunner.BrokenReadMarker"/>. A run that fails on a frame boundary, a nonzero exit included, gives the pages read so far.</returns>
     /// <exception cref="InvalidDataException">The streams broke the protocol; ffmpeg has been killed.</exception>
-    public static async Task<(KeyframePage[] Pages, bool SliceStructureError)> ReadAsync(Stream stdout, Stream stderr, Action kill, int threshold, FilterInstance showinfo)
+    public static async Task<(KeyframePage[] Pages, bool SliceStructureError, bool ReadBroke)> ReadAsync(Stream stdout, Stream stderr, Action kill, int threshold, FilterInstance showinfo)
     {
         using var headers = new BlockingCollection<FrameHeader>();
         var log = RunBelowNormal("IntroSkipper keyframe log", () => ReadLog(stderr, headers, showinfo), kill);
@@ -54,7 +54,8 @@ internal static partial class RawPageReader
 
         // Both tasks end: a fault on either side kills ffmpeg, which closes the other stream.
         await Task.WhenAll(log, frames).ConfigureAwait(false);
-        return (await frames.ConfigureAwait(false), await log.ConfigureAwait(false));
+        var (sliceStructureError, readBroke) = await log.ConfigureAwait(false);
+        return (await frames.ConfigureAwait(false), sliceStructureError, readBroke);
     }
 
     // Thread.Priority never reaches a Linux thread: the runtime only calls pthread_setschedparam,
@@ -163,18 +164,57 @@ internal static partial class RawPageReader
     // Turns log lines into frame headers. A Dolby Vision frame logs kilobytes of side data, so
     // lines are searched as bytes, and only a line with a header or time base becomes a string.
     // Only the scan's showinfo instance logs a header or time base.
-    private static bool ReadLog(Stream stderr, BlockingCollection<FrameHeader> headers, FilterInstance showinfo)
+    private static (bool SliceStructureError, bool ReadBroke) ReadLog(Stream stderr, BlockingCollection<FrameHeader> headers, FilterInstance showinfo)
     {
         var timeBase = 0.0;
         var reset = false;
         var sliceStructureError = false;
+        var readBroke = false;
         var buffer = new byte[LogLineMaximumBytes];
+        var seam = FFmpegProcessRunner.BrokenReadMarker.Length - 1;
+        var seamTail = new byte[seam];
+        Span<byte> bridgeBuffer = stackalloc byte[seam * 2];
+        var carried = 0;
         try
         {
             var filled = 0;
             int read;
             while ((read = stderr.Read(buffer.AsSpan(filled))) > 0)
             {
+                if (!readBroke)
+                {
+                    var chunk = buffer.AsSpan(filled, read);
+                    if (chunk.IndexOf(FFmpegProcessRunner.BrokenReadMarker) >= 0)
+                    {
+                        readBroke = true;
+                    }
+                    else if (carried > 0)
+                    {
+                        var prefix = Math.Min(seam, chunk.Length);
+                        var bridge = bridgeBuffer[..(carried + prefix)];
+                        seamTail.AsSpan(0, carried).CopyTo(bridge);
+                        chunk[..prefix].CopyTo(bridge[carried..]);
+                        readBroke = bridge.IndexOf(FFmpegProcessRunner.BrokenReadMarker) >= 0;
+                    }
+
+                    if (!readBroke)
+                    {
+                        var nextCarried = Math.Min(seam, carried + read);
+                        if (read >= seam)
+                        {
+                            chunk[^seam..].CopyTo(seamTail);
+                        }
+                        else
+                        {
+                            var keep = Math.Min(carried, seam - read);
+                            seamTail.AsSpan(carried - keep, keep).CopyTo(seamTail);
+                            chunk.CopyTo(seamTail.AsSpan(keep));
+                        }
+
+                        carried = nextCarried;
+                    }
+                }
+
                 var rest = buffer.AsSpan(0, filled + read);
                 int newline;
                 while ((newline = rest.IndexOf((byte)'\n')) >= 0)
@@ -194,7 +234,7 @@ internal static partial class RawPageReader
             }
 
             ReadLine(buffer.AsSpan(0, filled));
-            return sliceStructureError;
+            return (sliceStructureError, readBroke);
         }
         finally
         {

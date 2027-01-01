@@ -1,5 +1,6 @@
 import type { PluginConfig } from "../config/schema.ts";
 import { isAbortError } from "../lifecycle.ts";
+import { errorText } from "../utils.ts";
 import type {
     ApiResult,
     SegmentDto,
@@ -71,8 +72,10 @@ type RequestOptions = {
  * JSON, and answers with an ApiResult: `ok: true` with the parsed body (null
  * when the response is empty), or `ok: false` with the server's error text or
  * the network error message. It never throws for a failed request. The one
- * exception is `signal`: when it aborts, the returned promise rejects with the
- * fetch AbortError so the caller's continuation stops.
+ * exception is `signal`: when it aborts with an AbortError, the returned
+ * promise rejects with the fetch AbortError so the caller's continuation stops.
+ * A signal aborted by a timeout is a failed request, because Firefox and
+ * WebKit report a timed-out fetch as an AbortError too.
  */
 async function request<T>(url: string, options: RequestOptions = {}): Promise<ApiResult<T>> {
     const method = options.method ?? "GET";
@@ -96,7 +99,13 @@ async function request<T>(url: string, options: RequestOptions = {}): Promise<Ap
         }
         return { ok: false, status: response.status, error: await readErrorMessage(response) };
     } catch (err: unknown) {
-        if (isAbortError(err)) throw err;
+        if (isAbortError(err)) {
+            const reason: unknown = options.signal?.reason;
+            if (options.signal?.aborted && !isAbortError(reason)) {
+                return { ok: false, status: null, error: errorText(reason) };
+            }
+            throw err;
+        }
         return {
             ok: false,
             status: null,
