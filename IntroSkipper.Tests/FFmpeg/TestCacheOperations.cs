@@ -1397,7 +1397,7 @@ public sealed class TestCacheOperations
     {
         using var scope = new CachingPluginScope();
         var log = PageLog(1000) + "[in#0 @ 0x1] Error during demuxing: I/O error\n";
-        using var ffmpeg = new FakeFfmpegScript(log, Frame, probe: ProbeLog("hevc", "yuv420p10le"));
+        using var ffmpeg = new FakeFfmpegScript(log, Frame, probe: ProbeLog("hevc", "yuv420p10le"), exitCode: 0);
         var episode = FailedRunEpisode();
         var logger = new ScanLogger();
         var service = scope.CreateFFmpegService(logger);
@@ -1414,7 +1414,7 @@ public sealed class TestCacheOperations
     {
         using var scope = new CachingPluginScope();
         const string Log = "[silencedetect @ 0x1] silence_start: 1.0\n[silencedetect @ 0x1] silence_end: 2.0\n[in#0 @ 0x1] Error during demuxing: I/O error\n";
-        using var ffmpeg = new FakeFfmpegScript(Log, []);
+        using var ffmpeg = new FakeFfmpegScript(Log, [], exitCode: 0);
         var episode = FailedRunEpisode();
         var logger = new ScanLogger();
         var service = scope.CreateFFmpegService(logger);
@@ -1429,7 +1429,7 @@ public sealed class TestCacheOperations
     public async Task FingerprintAsync_DemuxErrorThrowsFingerprintExceptionAndCachesNothing()
     {
         using var scope = new CachingPluginScope();
-        using var ffmpeg = new FakeFfmpegScript("[in#0 @ 0x1] Error during demuxing: I/O error\n", [1, 2, 3, 4]);
+        using var ffmpeg = new FakeFfmpegScript("[in#0 @ 0x1] Error during demuxing: I/O error\n", [1, 2, 3, 4], exitCode: 0);
         var episode = new QueuedEpisode { EpisodeId = Guid.NewGuid(), Path = "episode.mkv", Duration = 300, IntroFingerprintEnd = 60 };
         var logger = new ScanLogger();
         var service = scope.CreateFFmpegService(logger);
@@ -1511,14 +1511,14 @@ public sealed class TestCacheOperations
     // exits hardwareExitCode, or first sleeps for 20 s when hardwareHangs. When filteredLog is
     // set, a run with -bsf:v writes filteredLog and filteredFrames, then exits 0, or 8 when
     // filteredFrames is not set. Any other run writes the
-    // log, then the frames, then exits 3, or first sleeps for 20 s when it hangs. TOKEN in a log
+    // log, then the frames, then exits with exitCode (3 by default), or first sleeps for 20 s when it hangs. TOKEN in a log
     // stands for the token of the filter instance in the run's arguments, showinfo@token or
     // blackframe@token.
     private sealed class FakeFfmpegScript : IDisposable
     {
         private readonly DirectoryInfo _directory = Directory.CreateTempSubdirectory("IntroSkipper.Tests.");
 
-        public FakeFfmpegScript(string log, byte[] frames, bool hangs = false, string probe = "", string hardwareLog = "", byte[]? hardwareFrames = null, bool hardwareHangs = false, int hardwareExitCode = 1, bool probeHangs = false, string? filteredLog = null, byte[]? filteredFrames = null)
+        public FakeFfmpegScript(string log, byte[] frames, bool hangs = false, string probe = "", string hardwareLog = "", byte[]? hardwareFrames = null, bool hardwareHangs = false, int hardwareExitCode = 1, bool probeHangs = false, string? filteredLog = null, byte[]? filteredFrames = null, int exitCode = 3)
         {
             var logPath = Write("log", log);
             var framesPath = Write("frames", frames);
@@ -1547,7 +1547,7 @@ public sealed class TestCacheOperations
                     Log(logPath),
                     $"type \"{framesPath}\"",
                     .. hangs ? [Sleep] : Array.Empty<string>(),
-                    "exit /b 3"]);
+                    $"exit /b {exitCode}"]);
             }
             else
             {
@@ -1560,7 +1560,7 @@ public sealed class TestCacheOperations
                     $"sed \"s/TOKEN/$token/g\" '{logPath}' >&2",
                     $"cat '{framesPath}'",
                     .. hangs ? ["sleep 20"] : Array.Empty<string>(),
-                    "exit 3"]);
+                    $"exit {exitCode}"]);
                 File.SetUnixFileMode(script, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
             }
 

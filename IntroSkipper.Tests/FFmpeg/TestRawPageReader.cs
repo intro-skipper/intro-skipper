@@ -315,19 +315,18 @@ public sealed class TestRawPageReader
     [InlineData(64 * 1024)]
     public async Task DetectsDemuxErrorMidLineAndAcrossReads(int chunkSize)
     {
-        using var ffmpeg = new FakeFfmpeg();
-        var read = ffmpeg.ReadAsync();
-
+        // The streams hand out at most chunkSize bytes per read, so a chunk under the marker's
+        // length splits it across reads whatever the pipe would have coalesced.
         var text = TimeBase + Header(0, "4x2") + "[hevc @ 0x1] partial line Error during demuxing: I/O error\n";
-        foreach (var piece in text.Chunk(chunkSize))
-        {
-            ffmpeg.Log(new string(piece));
-        }
+        var frame = new byte[(4 * 2) + (2 * 2)];
+        Array.Fill(frame, (byte)10);
+        var (pages, _, readBroke) = await RawPageReader.ReadAsync(
+            new ChunkedStream(frame, chunkSize),
+            new ChunkedStream(Encoding.ASCII.GetBytes(text), chunkSize),
+            () => { },
+            16,
+            Showinfo).WaitAsync(TimeSpan.FromSeconds(60));
 
-        ffmpeg.WriteFrame(4, 2, luma: 10, u: 128, v: 128);
-        ffmpeg.Exit();
-
-        var (pages, _, readBroke) = await read;
         Assert.Single(pages);
         Assert.True(readBroke);
     }
@@ -362,6 +361,14 @@ public sealed class TestRawPageReader
 
             return 0;
         }
+    }
+
+    // Hands out at most ChunkSize bytes per read.
+    private sealed class ChunkedStream(byte[] bytes, int chunkSize) : MemoryStream(bytes)
+    {
+        public override int Read(Span<byte> buffer) => base.Read(buffer[..Math.Min(chunkSize, buffer.Length)]);
+
+        public override int Read(byte[] buffer, int offset, int count) => base.Read(buffer, offset, Math.Min(count, chunkSize));
     }
 
     // An empty stream whose reads wait for the gate.
