@@ -69,10 +69,11 @@ public class TestFFmpegService
         };
         var pidFile = Path.Join(Path.GetTempPath(), "IntroSkipper.Tests." + Guid.NewGuid().ToString("N") + ".pid");
         var (processPath, args) = OperatingSystem.IsWindows()
-            ? ("powershell.exe", new[] { "-NoProfile", "-NonInteractive", "-Command", $"Set-Content -LiteralPath '{pidFile}' -Value $PID; Start-Sleep -Seconds 30" })
-            : ("/bin/sh", new[] { "-c", $"echo $$ > '{pidFile}'; sleep 30" });
+            ? ("powershell.exe", (string[])["-NoProfile", "-NonInteractive", "-Command", $"Set-Content -LiteralPath '{pidFile}' -Value $PID; Start-Sleep -Seconds 30"])
+            : ("/bin/sh", (string[])["-c", $"echo $$ > '{pidFile}'; sleep 30"]);
 
         var fault = new InvalidOperationException("reader fault after abandoned kill");
+        var readerFaulted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var unobserved = false;
         void Record(object? sender, UnobservedTaskExceptionEventArgs e) => unobserved |= e.Exception.InnerExceptions.Contains(fault);
         TaskScheduler.UnobservedTaskException += Record;
@@ -86,6 +87,7 @@ public class TestFFmpegService
                 async (stdout, stderr, _) =>
                 {
                     await Task.WhenAll(stdout.CopyToAsync(Stream.Null), stderr.CopyToAsync(Stream.Null));
+                    readerFaulted.TrySetResult();
                     throw fault;
                 },
                 timeout,
@@ -126,7 +128,7 @@ public class TestFFmpegService
                 }
             }
 
-            await Task.Delay(50);
+            await readerFaulted.Task.WaitAsync(TimeSpan.FromSeconds(5));
             GC.Collect();
             GC.WaitForPendingFinalizers();
         }
@@ -149,8 +151,8 @@ public class TestFFmpegService
             KillWait = TimeSpan.FromMilliseconds(200),
         };
         var (processPath, args) = OperatingSystem.IsWindows()
-            ? ("cmd.exe", new[] { "/c", "exit 0" })
-            : ("/bin/sh", new[] { "-c", "exit 0" });
+            ? ("cmd.exe", (string[])["/c", "exit 0"])
+            : ("/bin/sh", (string[])["-c", "exit 0"]);
         using var cancellation = new CancellationTokenSource(cancel ? 200 : Timeout.Infinite);
         var releaseReader = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var timeout = cancel ? Timeout.Infinite : 200;
