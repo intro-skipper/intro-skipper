@@ -305,6 +305,32 @@ public sealed class TestRawPageReader
         Assert.False(unobserved);
     }
 
+    /// <summary>
+    /// A demux error logged behind another thread's unfinished line or across chunk boundaries is
+    /// still reported as a broken read.
+    /// </summary>
+    [Theory]
+    [InlineData(1)]
+    [InlineData(7)]
+    [InlineData(64 * 1024)]
+    public async Task DetectsDemuxErrorMidLineAndAcrossReads(int chunkSize)
+    {
+        // The streams hand out at most chunkSize bytes per read, so a chunk under the marker's
+        // length splits it across reads whatever the pipe would have coalesced.
+        var text = TimeBase + Header(0, "4x2") + "[hevc @ 0x1] partial line Error during demuxing: I/O error\n";
+        var frame = new byte[(4 * 2) + (2 * 2)];
+        Array.Fill(frame, (byte)10);
+        var (pages, _, readBroke) = await RawPageReader.ReadAsync(
+            new ChunkedStream(frame, chunkSize),
+            new ChunkedStream(Encoding.ASCII.GetBytes(text), chunkSize),
+            () => { },
+            16,
+            Showinfo).WaitAsync(TimeSpan.FromSeconds(60));
+
+        Assert.Single(pages);
+        Assert.True(readBroke);
+    }
+
     private static string Header(int pts, string size) => Header(pts.ToString(System.Globalization.CultureInfo.InvariantCulture), size);
 
     // showinfo's line at checksum=0, on jellyfin-ffmpeg 8.1.2.
@@ -335,6 +361,14 @@ public sealed class TestRawPageReader
 
             return 0;
         }
+    }
+
+    // Hands out at most ChunkSize bytes per read.
+    private sealed class ChunkedStream(byte[] bytes, int chunkSize) : MemoryStream(bytes)
+    {
+        public override int Read(Span<byte> buffer) => base.Read(buffer[..Math.Min(chunkSize, buffer.Length)]);
+
+        public override int Read(byte[] buffer, int offset, int count) => base.Read(buffer, offset, Math.Min(count, chunkSize));
     }
 
     // An empty stream whose reads wait for the gate.
@@ -380,7 +414,7 @@ public sealed class TestRawPageReader
 
         public bool Killed { get; private set; }
 
-        public Task<(KeyframePage[] Pages, bool SliceStructureError)> ReadAsync()
+        public Task<(KeyframePage[] Pages, bool SliceStructureError, bool ReadBroke)> ReadAsync()
             => RawPageReader.ReadAsync(_stdout.Reader.AsStream(), _stderr.Reader.AsStream(), Kill, 16, Showinfo)
                 .WaitAsync(TimeSpan.FromSeconds(60));
 

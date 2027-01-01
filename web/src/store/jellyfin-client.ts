@@ -1,4 +1,5 @@
 import { getJson } from "./api.ts";
+import { mapWithConcurrency } from "../utils.ts";
 import type {
     JellyfinItemsResponse,
     JellyfinLibraryItem,
@@ -24,50 +25,61 @@ function isSupportedCollectionType(
     return collectionType == null || SUPPORTED_COLLECTION_TYPES.has(collectionType);
 }
 
-// Library and show listings are shared by the exclusion suggestions and the
-// timestamps browser. Entries older than LISTING_TTL_MS are refetched on the next
-// read, so new media shows up without a page reload while switching tabs stays
-// cheap (the timestamps tab lists every library's shows on open). Only successful
-// responses are kept, so a failed request is retried on the next call.
 const LISTING_TTL_MS = 60_000;
+const LISTING_TIMEOUT_MS = 30_000;
+export const SHOW_PAGE_SIZE = 100;
 
 type Listing<T> = { loadedAt: number; value: Promise<T> };
+type ShowPage = { shows: ShowItem[]; total: number };
 
-function fresh<T>(listing: Listing<T> | undefined): Promise<T> | null {
-    return listing && Date.now() - listing.loadedAt < LISTING_TTL_MS ? listing.value : null;
+function isFresh<T>(listing: Listing<T>): boolean {
+    return Date.now() - listing.loadedAt < LISTING_TTL_MS;
 }
 
 let librariesCache: Listing<LibraryInfo[]> | undefined;
-const showsByLibrary = new Map<string, Listing<ShowItem[]>>();
+const showsByLibrary = new Map<string, Listing<ShowPage> & { loadingAll?: Promise<ShowPage> }>();
+let listings = new AbortController();
+
+function listingSignal(signal: AbortSignal): AbortSignal {
+    return AbortSignal.any([signal, AbortSignal.timeout(LISTING_TIMEOUT_MS)]);
+}
+
+export function clearListings(): void {
+    listings.abort();
+    listings = new AbortController();
+    librariesCache = undefined;
+    showsByLibrary.clear();
+}
 
 export function getLibraries(): Promise<LibraryInfo[]> {
-    const cached = fresh(librariesCache);
-    if (cached) return cached;
+    if (librariesCache && isFresh(librariesCache)) return librariesCache.value;
 
-    const loading = getJson<JellyfinItemsResponse<JellyfinLibraryItem>>("UserViews").then(
-        (result) => {
-            if (!result.ok) {
-                librariesCache = undefined;
-                console.error("Failed to load libraries", result.error);
-                return [];
-            }
-            return (result.data?.Items ?? [])
-                .filter((item) => item.Id && isSupportedCollectionType(item.CollectionType))
-                .map((item) => ({
-                    Id: item.Id!,
-                    Name: item.Name ?? "Unknown",
-                    CollectionType: (item.CollectionType ?? null) as SupportedCollectionType,
-                }));
-        },
-    );
+    const loading = getJson<JellyfinItemsResponse<JellyfinLibraryItem>>(
+        "UserViews",
+        listingSignal(listings.signal),
+    ).then((result) => {
+        if (!result.ok) throw new Error(result.error);
+        return (result.data?.Items ?? [])
+            .filter((item) => item.Id && isSupportedCollectionType(item.CollectionType))
+            .map((item) => ({
+                Id: item.Id!,
+                Name: item.Name ?? "Unknown",
+                CollectionType: (item.CollectionType ?? null) as SupportedCollectionType,
+            }));
+    });
     librariesCache = { loadedAt: Date.now(), value: loading };
+    loading.catch(() => {
+        if (librariesCache?.value === loading) librariesCache = undefined;
+    });
     return loading;
 }
 
-export function getShowsInLibrary(libraryId: string, libraryName: string): Promise<ShowItem[]> {
-    const cached = fresh(showsByLibrary.get(libraryId));
-    if (cached) return cached;
-
+async function fetchShows(
+    libraryId: string,
+    libraryName: string,
+    start: number | undefined,
+    signal: AbortSignal,
+): Promise<ShowPage> {
     const params = new URLSearchParams({
         parentId: libraryId,
         includeItemTypes: "Series,Movie",
@@ -79,42 +91,86 @@ export function getShowsInLibrary(libraryId: string, libraryName: string): Promi
         collapseBoxSetItems: "false",
         // The listing needs names and years only; thumbnails are built by URL.
         enableImages: "false",
+        enableUserData: "false",
     });
-    const loading = getJson<JellyfinItemsResponse<JellyfinMediaItem>>(
+    if (start !== undefined) {
+        params.set("startIndex", String(start));
+        params.set("limit", String(SHOW_PAGE_SIZE));
+        params.set("enableTotalRecordCount", "true");
+    }
+    const result = await getJson<JellyfinItemsResponse<JellyfinMediaItem>>(
         `Items?${params.toString()}`,
-    ).then((result) => {
-        if (!result.ok) {
-            showsByLibrary.delete(libraryId);
-            console.error("Failed to load shows for library", libraryId, result.error);
-            return [];
+        listingSignal(signal),
+    );
+    if (!result.ok) throw new Error(result.error);
+    const shows = (result.data?.Items ?? [])
+        .filter((item) => item.Id)
+        .map((item) => ({
+            Id: item.Id!,
+            Name: item.Name ?? "Unknown",
+            ProductionYear: item.ProductionYear ?? null,
+            Type: item.Type === "Movie" ? "Movie" : "Series",
+            LibraryId: libraryId,
+            LibraryName: libraryName,
+        }));
+    return { shows, total: result.data?.TotalRecordCount ?? shows.length };
+}
+
+async function listingFor(libraryId: string, libraryName: string, all: boolean): Promise<ShowPage> {
+    const { signal } = listings;
+    const cached = showsByLibrary.get(libraryId);
+    if (cached && isFresh(cached)) {
+        const page = await cached.value;
+        if (!all || page.shows.length >= page.total) return page;
+        signal.throwIfAborted();
+        if (cached.loadingAll) return cached.loadingAll;
+        const loading = fetchShows(libraryId, libraryName, undefined, signal);
+        cached.loadingAll = loading;
+        try {
+            const complete = await loading;
+            cached.value = loading;
+            cached.loadedAt = Date.now();
+            return complete;
+        } finally {
+            cached.loadingAll = undefined;
         }
-        return (result.data?.Items ?? [])
-            .filter((item) => item.Id)
-            .map((item) => ({
-                Id: item.Id!,
-                Name: item.Name ?? "Unknown",
-                ProductionYear: item.ProductionYear ?? null,
-                Type: item.Type === "Movie" ? "Movie" : "Series",
-                LibraryId: libraryId,
-                LibraryName: libraryName,
-            }));
-    });
+    }
+
+    const loading = fetchShows(libraryId, libraryName, all ? undefined : 0, signal);
     showsByLibrary.set(libraryId, { loadedAt: Date.now(), value: loading });
+    loading.catch(() => {
+        if (showsByLibrary.get(libraryId)?.value === loading) showsByLibrary.delete(libraryId);
+    });
     return loading;
 }
 
-// Every show and movie across the supported libraries.
+export async function getShowPage(
+    libraryId: string,
+    libraryName: string,
+    start: number,
+    signal: AbortSignal,
+): Promise<ShowPage> {
+    const { shows, total } = await listingFor(libraryId, libraryName, false);
+    if (start === 0 && shows.length <= SHOW_PAGE_SIZE) return { shows, total };
+    if (start < shows.length) {
+        return { shows: shows.slice(start, start + SHOW_PAGE_SIZE), total };
+    }
+    return fetchShows(libraryId, libraryName, start, signal);
+}
+
 export async function getAllShows(): Promise<ShowItem[]> {
+    const { signal } = listings;
     const libraries = await getLibraries();
-    const groups = await Promise.all(
-        libraries.map((library) => getShowsInLibrary(library.Id, library.Name)),
-    );
+    const groups = await mapWithConcurrency(libraries, 4, async (library) => {
+        signal.throwIfAborted();
+        return (await listingFor(library.Id, library.Name, true)).shows;
+    });
     return groups.flat();
 }
 
 export async function getSeasons(seriesId: string, signal?: AbortSignal): Promise<SeasonItem[]> {
     const result = await getJson<JellyfinItemsResponse<JellyfinSeasonItem>>(
-        `Shows/${encodeURIComponent(seriesId)}/Seasons`,
+        `Shows/${encodeURIComponent(seriesId)}/Seasons?enableImages=false&enableUserData=false`,
         signal,
     );
     if (!result.ok) {
@@ -137,7 +193,8 @@ export async function getEpisodes(
 ): Promise<EpisodeItem[]> {
     const params = new URLSearchParams({
         seasonId,
-        enableImages: "true",
+        enableImages: "false",
+        enableUserData: "false",
     });
     const result = await getJson<JellyfinItemsResponse<JellyfinEpisodeItem>>(
         `Shows/${encodeURIComponent(seriesId)}/Episodes?${params.toString()}`,

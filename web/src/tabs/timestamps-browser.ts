@@ -1,7 +1,14 @@
-import type { LibraryInfo, ShowItem, SeasonItem, EpisodeItem, Tab } from "../types.ts";
+import type { ShowItem, SeasonItem, EpisodeItem, Tab } from "../types.ts";
 import { createNavState } from "./timestamp-nav.ts";
-import { getEpisodesWithSegments, getDisabledItemIds } from "./timestamp-data.ts";
-import { getLibraries, getSeasons } from "../store/jellyfin-client.ts";
+import { getDisabledItemIds } from "./timestamp-data.ts";
+import {
+    getAllShows,
+    getEpisodes,
+    getLibraries,
+    getSeasons,
+    getShowPage,
+    SHOW_PAGE_SIZE,
+} from "../store/jellyfin-client.ts";
 import * as api from "../store/api.ts";
 import { el } from "../components/dom.ts";
 import { errorText, pluralize, showTitle } from "../utils.ts";
@@ -37,11 +44,11 @@ function createTimestampsBrowser(container: HTMLElement, signal: AbortSignal): v
     let currentSeasons: SeasonItem[] = [];
 
     const contentEl = el("div", { className: "ts-view" });
-    const libraryCountEls = new Map<string, HTMLElement>();
+    const libraryOffsets = new Map<string, number>();
 
     const nav = breadcrumbNav({
         segments: [{ label: "All Libraries" }],
-        allShows: [],
+        getShows: getAllShows,
         onSearchSelect: (show) => {
             void navigateToShow(show).catch(ignoreAbort);
         },
@@ -100,41 +107,17 @@ function createTimestampsBrowser(container: HTMLElement, signal: AbortSignal): v
     function resetViewContent(): void {
         currentSeasonTabs = null;
         currentSeasons = [];
+        epList.clear();
         contentEl.replaceChildren();
         setPanelBusy(false);
         setPanelTabState(null);
         actions.toggle(false);
     }
 
-    function syncSearchIndex(): void {
-        nav.updateShows(nav$.getAllCachedShows());
-    }
-
-    function setLibraryCount(libraryId: string, text: string): void {
-        const countEl = libraryCountEls.get(libraryId);
-        if (countEl) {
-            countEl.textContent = text;
-        }
-    }
-
-    // The listing feeds the tab-wide search index even after the libraries view
-    // is gone; only the card's count belongs to the view.
-    async function loadLibraryCount(lib: LibraryInfo, view: AbortSignal): Promise<void> {
-        try {
-            const shows = await nav$.ensureLibraryShows(lib.Id, lib.Name);
-            syncSearchIndex();
-            if (!view.aborted) setLibraryCount(lib.Id, pluralize(shows.length, "item"));
-        } catch (err) {
-            if (isAbortError(err)) return;
-            if (!view.aborted) setLibraryCount(lib.Id, "Unavailable");
-        }
-    }
-
     async function navigateToLibraries(): Promise<void> {
         const view = nextView();
 
         nav$.setState({ view: "libraries" });
-        libraryCountEls.clear();
         resetViewContent();
         updateBreadcrumbs();
 
@@ -148,7 +131,14 @@ function createTimestampsBrowser(container: HTMLElement, signal: AbortSignal): v
                     { className: "ts-episode-runtime" },
                     "Loading items…",
                 );
-                libraryCountEls.set(lib.Id, countEl);
+                void getShowPage(lib.Id, lib.Name, 0, view).then(
+                    ({ total }) => {
+                        if (!view.aborted) countEl.textContent = pluralize(total, "item");
+                    },
+                    () => {
+                        if (!view.aborted) countEl.textContent = "Unavailable";
+                    },
+                );
 
                 const card = clickableCard({
                     title: lib.Name,
@@ -160,8 +150,6 @@ function createTimestampsBrowser(container: HTMLElement, signal: AbortSignal): v
 
                 contentEl.append(card);
             }
-
-            void Promise.all(libraries.map((lib) => loadLibraryCount(lib, view)));
         } catch (err) {
             if (isAbortError(err)) throw err;
             contentEl.append(
@@ -172,42 +160,44 @@ function createTimestampsBrowser(container: HTMLElement, signal: AbortSignal): v
         }
     }
 
-    async function navigateToShows(libraryId: string, libraryName: string): Promise<void> {
+    async function navigateToShows(
+        libraryId: string,
+        libraryName: string,
+        offset = libraryOffsets.get(libraryId) ?? 0,
+    ): Promise<void> {
         const view = nextView();
 
         nav$.setState({ view: "shows", libraryId, libraryName });
         resetViewContent();
         updateBreadcrumbs();
 
-        let libShows = nav$.getCachedShows(libraryId);
-
-        if (!libShows) {
-            contentEl.append(statusLine("Loading shows…"));
-            nav$.showDashboardLoading();
-            try {
-                libShows = await abortable(nav$.ensureLibraryShows(libraryId, libraryName), view);
-                setLibraryCount(libraryId, pluralize(libShows.length, "item"));
-                syncSearchIndex();
-                contentEl.replaceChildren();
-            } catch (err) {
-                if (isAbortError(err)) throw err;
-                setLibraryCount(libraryId, "Unavailable");
-                contentEl.replaceChildren();
-                contentEl.append(
-                    statusLine("Failed to load shows: " + errorText(err), "error"),
-                );
-                return;
-            } finally {
-                nav$.hideDashboardLoading();
-            }
-        }
-
-        if (libShows.length === 0) {
-            contentEl.append(statusLine("No shows found in this library."));
+        contentEl.append(statusLine("Loading shows…"));
+        let page;
+        try {
+            page = await abortable(getShowPage(libraryId, libraryName, offset, view), view);
+        } catch (err) {
+            if (isAbortError(err)) throw err;
+            contentEl.replaceChildren(statusLine("Failed to load shows: " + errorText(err), "error"));
             return;
         }
 
-        for (const show of libShows) {
+        if (page.shows.length === 0) {
+            if (offset > 0) return navigateToShows(libraryId, libraryName, 0);
+            contentEl.replaceChildren(statusLine("No shows found in this library."));
+            return;
+        }
+
+        libraryOffsets.set(libraryId, offset);
+        const changePage = (start: number) => {
+            void navigateToShows(libraryId, libraryName, start)
+                .then(() => contentEl.querySelector<HTMLElement>(".ts-episode-card-button")?.focus())
+                .catch(ignoreAbort);
+        };
+        contentEl.replaceChildren();
+        if (page.total > SHOW_PAGE_SIZE) {
+            contentEl.append(pageControls(offset, page.total, changePage));
+        }
+        for (const show of page.shows) {
             const card = clickableCard({
                 title: showTitle(show),
                 subtitle: show.Type,
@@ -216,6 +206,9 @@ function createTimestampsBrowser(container: HTMLElement, signal: AbortSignal): v
                 },
             });
             contentEl.append(card);
+        }
+        if (page.total > SHOW_PAGE_SIZE) {
+            contentEl.append(pageControls(offset, page.total, changePage));
         }
     }
 
@@ -311,11 +304,10 @@ function createTimestampsBrowser(container: HTMLElement, signal: AbortSignal): v
 
         nav$.showDashboardLoading();
         try {
-            const { episodes, segments, disabledItemIds } = await getEpisodesWithSegments(
-                show.Id,
-                season.Id,
-                panel,
-            );
+            const [episodes, disabledItemIds] = await Promise.all([
+                getEpisodes(show.Id, season.Id, panel),
+                getDisabledItemIds(season.Id, panel),
+            ]);
 
             if (episodes.length === 0) {
                 epList.setStatus("No episodes found.");
@@ -324,7 +316,6 @@ function createTimestampsBrowser(container: HTMLElement, signal: AbortSignal): v
 
             epList.render({
                 episodes,
-                segments,
                 disable: disableOption(disabledItemIds),
                 signal: panel,
             });
@@ -370,8 +361,7 @@ function createTimestampsBrowser(container: HTMLElement, signal: AbortSignal): v
 
             epList.render({
                 episodes: [movieEp],
-                segments: [result],
-                isMovie: true,
+                movieSegments: result,
                 disable: disableOption(disabledItemIds),
                 signal: panel,
             });
@@ -497,4 +487,24 @@ function createTimestampsBrowser(container: HTMLElement, signal: AbortSignal): v
 
         nav.updateSegments(segments);
     }
+}
+
+function pageControls(offset: number, total: number, changePage: (start: number) => void): HTMLElement {
+    const controls = el("nav", { className: "ts-page-controls", "aria-label": "Library pages" });
+    const prev = el("button", { type: "button" }, "Previous");
+    const next = el("button", { type: "button" }, "Next");
+    prev.disabled = offset === 0;
+    next.disabled = offset + SHOW_PAGE_SIZE >= total;
+    prev.addEventListener("click", () => changePage(offset - SHOW_PAGE_SIZE));
+    next.addEventListener("click", () => changePage(offset + SHOW_PAGE_SIZE));
+
+    const range = el("select", { "aria-label": "Library item range" });
+    for (let start = 0; start < total; start += SHOW_PAGE_SIZE) {
+        const end = Math.min(start + SHOW_PAGE_SIZE, total);
+        range.append(el("option", { value: String(start) }, `${start + 1}–${end} of ${total}`));
+    }
+    range.value = String(offset);
+    range.addEventListener("change", () => changePage(Number(range.value)));
+    controls.append(prev, range, next);
+    return controls;
 }
