@@ -394,6 +394,31 @@ public sealed class TestConfigHasher
         Assert.Equal(hash, ConfigHasher.LegacyChromaprintCacheWithoutLanguage(changedSelection, AnalysisMode.Introduction));
     }
 
+    [Fact]
+    public void FromStartFingerprintCacheVariant_KeysOnlyRangesStartingAtZero()
+    {
+        var config = new PluginConfiguration();
+        var fromStart = ConfigHasher.FingerprintCacheVariant("policy=most-channels", startsAtZero: true);
+
+        // Pinned: a from-start fingerprint row carries this variant, so rows fingerprinted
+        // before the seek to 0 was omitted no longer match a from-start read.
+        Assert.Equal("policy=most-channels|fromStart=v1", fromStart);
+        Assert.Equal(
+            "audio-stream-v1|policy=most-channels|fromStart=v1|483EC2EEBCCBCB61",
+            ConfigHasher.DetectionCache(config, CacheEntryType.Chromaprint, AnalysisMode.Introduction, fromStart));
+        Assert.Equal("stream-index=0", ConfigHasher.FingerprintCacheVariant("stream-index=0", startsAtZero: false));
+
+        // A later range, here Credits, keeps its variant, so its rows stay reusable.
+        Assert.Equal(
+            ConfigHasher.DetectionCache(config, CacheEntryType.Chromaprint, AnalysisMode.Credits, "stream-index=0"),
+            ConfigHasher.DetectionCache(config, CacheEntryType.Chromaprint, AnalysisMode.Credits, ConfigHasher.FingerprintCacheVariant("stream-index=0", startsAtZero: false)));
+
+        // A pre-fix from-start row is stream-scoped but not the from-start variant.
+        var rowWrittenBeforeTheFix = ConfigHasher.DetectionCache(config, CacheEntryType.Chromaprint, AnalysisMode.Introduction, "policy=most-channels");
+        Assert.False(ConfigHasher.IsStreamScopedDetectionCacheHashFor(rowWrittenBeforeTheFix, fromStart));
+        Assert.True(ConfigHasher.IsStreamScopedDetectionCacheHashFor(rowWrittenBeforeTheFix, "policy=most-channels"));
+    }
+
     /// <summary>
     /// Every scalar persisted setting (bool, number, string or enum) either reaches some
     /// analysis hash or is listed in <see cref="NotDetection"/>, so a new setting cannot change

@@ -27,6 +27,12 @@ internal static class ConfigHasher
     /// </summary>
     public const string DefaultAudioStreamCacheVariant = "policy=most-channels";
 
+    /// <summary>
+    /// Suffix of <see cref="FingerprintCacheVariant"/> for a range that starts at the beginning of
+    /// the file. Frozen: rows carrying it are already on disk.
+    /// </summary>
+    public const string FromStartFingerprintCacheVariantSuffix = "|fromStart=v1";
+
     private const string ChapterBeforeSubtitlePrecedenceToken = "|chapterBeforeSubtitle=v1";
     private const string SubtitleHashPrefix = "subtitle-v1:";
 
@@ -323,9 +329,7 @@ internal static class ConfigHasher
         // key, and the effective audio stream is the only remaining input to the bytes.
         if (type == CacheEntryType.Chromaprint)
         {
-            var streamIdentity = string.IsNullOrWhiteSpace(audioStreamIdentity)
-                ? DefaultAudioStreamCacheVariant
-                : audioStreamIdentity;
+            var streamIdentity = FingerprintCacheVariant(audioStreamIdentity, startsAtZero: false);
             var fingerprintHash = ComputeHash(Invariant(
                 $"fingerprint|v1|{type}|{mode}|audioStream={streamIdentity}"));
             return StreamScopedDetectionCacheHashPrefix + FormattableString.Invariant($"{streamIdentity}|{fingerprintHash}");
@@ -365,6 +369,24 @@ internal static class ConfigHasher
 
         var hash = ComputeHash(input);
         return hash;
+    }
+
+    /// <summary>
+    /// Gets the fingerprint cache variant of a range: the effective audio stream identity, with
+    /// <see cref="FromStartFingerprintCacheVariantSuffix"/> appended when the range starts at the
+    /// beginning of the file. Releases before the seek was omitted passed <c>-ss 0</c>, which lands
+    /// on the first video keyframe and drops audio stored before it, so their from-start rows hold
+    /// a different fingerprint of the same range and must not be read for one.
+    /// </summary>
+    /// <param name="audioStreamIdentity">Effective stream identity, or <see langword="null"/> for FFmpeg's default.</param>
+    /// <param name="startsAtZero">Whether the fingerprinted range starts at the beginning of the file.</param>
+    /// <returns>The cache variant that keys the fingerprint row.</returns>
+    public static string FingerprintCacheVariant(string? audioStreamIdentity, bool startsAtZero)
+    {
+        var streamIdentity = string.IsNullOrWhiteSpace(audioStreamIdentity)
+            ? DefaultAudioStreamCacheVariant
+            : audioStreamIdentity;
+        return startsAtZero ? streamIdentity + FromStartFingerprintCacheVariantSuffix : streamIdentity;
     }
 
     /// <summary>

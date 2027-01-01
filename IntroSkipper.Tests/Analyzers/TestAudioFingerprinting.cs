@@ -208,6 +208,7 @@ public class TestAudioFingerprinting
     /// <summary>
     /// Releases before stream selection fingerprinted ffmpeg's pick unmapped. A preferred language that
     /// selects ffmpeg's pick reuses their rows, also in a file whose default-variant rows are ambiguous.
+    /// Those rows were trimmed by a seek to 0, so the reusable range is the Credits window.
     /// </summary>
     [FactSkipFFmpegTests]
     public async Task PreferredLanguage_ReusesPreStreamSelectionRowOfFfmpegPick()
@@ -219,18 +220,18 @@ public class TestAudioFingerprinting
         using var scope = EntrypointTestHelpers.CreatePluginScope(new PluginConfiguration { PreferredAudioLanguage = "jpn" });
         var cacheDatabase = DatabaseTestHelpers.CreateCacheDatabase(scope.CacheDbPath);
         var ffmpegService = new FFmpegService(NullLogger<FFmpegService>.Instance, new DetectionCacheService(NullLogger<DetectionCacheService>.Instance, cacheDatabase));
-        var episode = new QueuedEpisode { EpisodeId = Guid.NewGuid(), Path = dualTrack, IntroFingerprintEnd = 60 };
+        var episode = new QueuedEpisode { EpisodeId = Guid.NewGuid(), Path = dualTrack, Duration = 1800, CreditsFingerprintStart = 1560, CreditsFingerprintEnd = 1800 };
         uint[] legacy = [111u, 222u, 333u];
         cacheDatabase.Upsert(
             episode.EpisodeId,
-            AnalysisMode.Introduction,
+            AnalysisMode.Credits,
             CacheEntryType.Chromaprint,
-            0,
-            60,
+            1560,
+            1800,
             DetectionCacheService.CompressBrotli(legacy),
-            ConfigHasher.LegacyChromaprintCacheWithoutLanguage(Plugin.Instance!.Configuration, AnalysisMode.Introduction));
+            ConfigHasher.LegacyChromaprintCacheWithoutLanguage(Plugin.Instance!.Configuration, AnalysisMode.Credits));
 
-        Assert.Equal(legacy, await ffmpegService.FingerprintAsync(episode, AnalysisMode.Introduction));
+        Assert.Equal(legacy, await ffmpegService.FingerprintAsync(episode, AnalysisMode.Credits));
     }
 
     /// <summary>
