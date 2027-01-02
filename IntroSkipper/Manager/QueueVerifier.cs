@@ -22,8 +22,8 @@ namespace IntroSkipper.Manager;
 /// under the hash the current settings produce for the other chapter source settles the
 /// episode too, flagged for the season pass's chapter source check
 /// (<see cref="QueuedEpisode.ChapterSourceChecks"/>), which reopens the mode only when the two
-/// sources hold different chapters. The expected hash depends on the season's analyzer action
-/// and the mode, not on the episode, so every per-mode value is computed once per instance.
+/// sources hold different chapters. Base hashes are computed once per mode, then combined
+/// with the episode's authoritative source snapshot.
 /// </summary>
 internal sealed partial class QueueVerifier
 {
@@ -45,7 +45,7 @@ internal sealed partial class QueueVerifier
 
     // First stored hash seen per mode, replaced by the first mismatching one, so the
     // reason log can quote the hash that caused the reprocessing.
-    private readonly Dictionary<AnalysisMode, (string Stored, bool Mismatch)> _storedHashByMode = [];
+    private readonly Dictionary<AnalysisMode, (string Stored, string Expected, bool Mismatch)> _storedHashByMode = [];
 
     // Episodes whose records predate file versioning, with the version to stamp on them.
     private readonly Dictionary<Guid, long> _fileVersionBackfill = [];
@@ -132,7 +132,7 @@ internal sealed partial class QueueVerifier
         foreach (var mode in _modes)
         {
             var judgement = _snapshot.AnalysisRecords.TryGetValue((candidate.EpisodeId, mode), out var record)
-                ? Judge(record, mode)
+                ? Judge(record, mode, candidate.SkipMe)
                 : new Judgement(RecordVerdict.Missing);
 
             if (judgement.Verdict != RecordVerdict.Missing && !fileChanged)
@@ -141,7 +141,7 @@ internal sealed partial class QueueVerifier
                 var mismatch = judgement.Verdict is RecordVerdict.Stale or RecordVerdict.SubtitleOnly;
                 if (!_storedHashByMode.TryGetValue(mode, out var stored) || (mismatch && !stored.Mismatch))
                 {
-                    _storedHashByMode[mode] = (record.ConfigHash, mismatch);
+                    _storedHashByMode[mode] = (record.ConfigHash, ConfigHasher.WithSkipMe(_currentByMode[mode].ConfigHash, mode, _actionByMode[mode], candidate.SkipMe), mismatch);
                 }
             }
 
@@ -196,22 +196,29 @@ internal sealed partial class QueueVerifier
         }
     }
 
-    private Judgement Judge(AnalysisRecord record, AnalysisMode mode)
+    private Judgement Judge(AnalysisRecord record, AnalysisMode mode, SkipMeSnapshot? skipMe)
     {
         if (string.IsNullOrEmpty(record.ConfigHash))
         {
             return new Judgement(RecordVerdict.Missing);
         }
 
-        if (TryCurrent(record.ConfigHash, mode, out var matched))
+        var current = ConfigHasher.WithSkipMe(_currentByMode[mode], mode, _actionByMode[mode], skipMe);
+        if (!ConfigHasher.SameSkipMeInput(record.ConfigHash, current.ConfigHash))
+        {
+            return new Judgement(RecordVerdict.Stale);
+        }
+
+        if (TryCurrent(record.ConfigHash, mode, out var matched, skipMe))
         {
             return new Judgement(RecordVerdict.Current, ConfirmAs: matched);
         }
 
         if (_config.KeepExistingAnalysis)
         {
-            var current = _currentByMode[mode];
-            RecordHashes? available = _availableByMode?[mode];
+            RecordHashes? available = _availableByMode is { } availableByMode
+                ? ConfigHasher.WithSkipMe(availableByMode[mode], mode, _actionByMode[mode], skipMe)
+                : null;
             if (record.KeepHash is null)
             {
                 return new Judgement(RecordVerdict.Kept, ConfirmAs: new RecordHashes(record.ConfigHash, (available ?? current).KeepHash));
@@ -306,7 +313,7 @@ internal sealed partial class QueueVerifier
                 {
                     mediaConfirmed = true;
                 }
-                else if (mode is not (AnalysisMode.Recap or AnalysisMode.Preview) || TryCurrent(record.ConfigHash, mode, out _))
+                else if (mode is not (AnalysisMode.Recap or AnalysisMode.Preview) || TryCurrent(record.ConfigHash, mode, out _, candidate.SkipMe))
                 {
                     candidate.FileChanged = true;
                     return (true, new HashSet<AnalysisMode>());
@@ -354,17 +361,19 @@ internal sealed partial class QueueVerifier
     /// cannot discard results produced while it was available. While the probe fails, a hash
     /// made with Chromaprint available matches its own record hashes.
     /// </summary>
-    private bool TryCurrent(string hash, AnalysisMode mode, out RecordHashes current)
+    private bool TryCurrent(string hash, AnalysisMode mode, out RecordHashes current, SkipMeSnapshot? skipMe = null)
     {
-        current = _currentByMode[mode];
+        current = ConfigHasher.WithSkipMe(_currentByMode[mode], mode, _actionByMode[mode], skipMe);
         if (string.Equals(hash, current.ConfigHash, StringComparison.Ordinal))
         {
             return true;
         }
 
-        if (_availableByMode is { } availableByMode && string.Equals(hash, availableByMode[mode].ConfigHash, StringComparison.Ordinal))
+        if (_availableByMode is { } availableByMode
+            && ConfigHasher.WithSkipMe(availableByMode[mode], mode, _actionByMode[mode], skipMe) is var available
+            && string.Equals(hash, available.ConfigHash, StringComparison.Ordinal))
         {
-            current = availableByMode[mode];
+            current = available;
             return true;
         }
 
@@ -445,7 +454,7 @@ internal sealed partial class QueueVerifier
                 && verified.Any(episode => !episode.FileChanged
                     && episode.GetAnalyzed(mode) == EpisodeState.NotAnalyzed
                     && _snapshot.AnalysisRecords.TryGetValue((episode.EpisodeId, mode), out var record)
-                    && Judge(record, mode).Verdict is RecordVerdict.Current or RecordVerdict.Kept);
+                    && Judge(record, mode, episode.SkipMe).Verdict is RecordVerdict.Current or RecordVerdict.Kept);
             if (sidecarVersionChanged)
             {
                 LogSeasonSubtitleFilesChanged(logger, mode, pending, verified.Count, first.SeriesName, first.SeasonNumber);
@@ -460,7 +469,7 @@ internal sealed partial class QueueVerifier
                     first.SeriesName,
                     first.SeasonNumber,
                     stored.Stored,
-                    _currentByMode[mode].ConfigHash,
+                    stored.Expected,
                     ConfigHasher.CarriesChromaprintAvailability(mode) ? _ffmpegValid.ToString() : "n/a");
             }
             else

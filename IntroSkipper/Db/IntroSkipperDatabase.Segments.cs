@@ -20,7 +20,7 @@ public sealed partial class IntroSkipperDatabase
     /// <summary>
     /// Atomically replaces an item's active automatic segments of a mode with the admitted
     /// subset of <paramref name="segments"/> (<see cref="AutoSegmentAdmissionPolicy"/>:
-    /// tombstones, user rows and intro overlap for credits reject a candidate; a repeat of an
+    /// tombstones, user rows and intro overlap for locally detected credits reject a candidate; a repeat of an
     /// earlier candidate is dropped). Rows whose boundaries match an accepted segment keep
     /// their ids; an empty list clears the rows of the writer's rank; a non-empty list whose
     /// candidates were all rejected leaves the standing rows untouched. User segments and
@@ -28,10 +28,11 @@ public sealed partial class IntroSkipperDatabase
     /// item's projection in the same transaction.
     /// </summary>
     /// <remarks>
-    /// A mode serves one automatic result, the one of the highest rank. In Recap and Preview,
+    /// A mode serves one automatic result, the one of the highest rank. SkipMe ranks above
+    /// local sources in every mode. Among local sources in Recap and Preview,
     /// <see cref="SegmentSource.Chapter"/> rows rank first, then
     /// <see cref="SegmentSource.Subtitle"/>, then every other analyzer, then
-    /// <see cref="SegmentSource.CreditsDerived"/>; in the other modes every source ranks the
+    /// <see cref="SegmentSource.CreditsDerived"/>; in the other modes every local source ranks the
     /// same. A row ranks by its source only while its <see cref="DbSegment.ConfigHash"/> is
     /// empty or equals <paramref name="configHash"/>: a row another configuration produced is
     /// stale, ranks below every writer, and neither blocks the write nor survives it. A
@@ -63,7 +64,7 @@ public sealed partial class IntroSkipperDatabase
         return ReplaceAutoSegmentsCoreAsync(
             itemId,
             mode,
-            [.. segments.Select(s => new AttributedSegment(s, source))],
+            [.. segments.Select(s => AutomaticTicks(s, source))],
             source,
             configHash,
             cancellationToken);
@@ -93,8 +94,31 @@ public sealed partial class IntroSkipperDatabase
             throw new ArgumentException("Per-segment analysis writes must not use the User or CreditsDerived source.", nameof(segments));
         }
 
-        return ReplaceAutoSegmentsCoreAsync(itemId, mode, segments, writer: null, configHash, cancellationToken);
+        return ReplaceAutoSegmentsCoreAsync(itemId, mode, [.. segments.Select(s => AutomaticTicks(s.Segment, s.Source))], writer: null, configHash, cancellationToken);
     }
+
+    /// <summary>
+    /// Applies the automatic replacement and journaling policy to authoritative source ticks
+    /// without a seconds conversion. Manual rows and tombstones retain their admission rules.
+    /// </summary>
+    /// <param name="itemId">Item receiving the authoritative ranges.</param>
+    /// <param name="mode">The ranges' segment type.</param>
+    /// <param name="ranges">Validated source boundaries in ticks.</param>
+    /// <param name="configHash">Analysis hash including the source snapshot.</param>
+    /// <param name="cancellationToken">Cancellation token.</param>
+    /// <returns>The number of admitted ranges written or kept.</returns>
+    internal Task<int> ReplaceSkipMeSegmentsAsync(
+        Guid itemId,
+        AnalysisMode mode,
+        IReadOnlyList<(long Start, long End)> ranges,
+        string configHash = "",
+        CancellationToken cancellationToken = default)
+        => ReplaceAutoSegmentsCoreAsync(itemId, mode, [.. ranges.Select(range => (range.Start, range.End, SegmentSource.SkipMe))], SegmentSource.SkipMe, configHash, cancellationToken);
+
+    private static (long Start, long End, SegmentSource Source) AutomaticTicks(Segment segment, SegmentSource source)
+        => TickConversions.TryFromSecondsRange(segment.Start, segment.End, out var start, out var end)
+            ? (start, end, source)
+            : (-1, -1, source);
 
     /// <summary>
     /// Removes active subtitle-generated segments after a subtitle source was read
@@ -135,7 +159,9 @@ public sealed partial class IntroSkipperDatabase
     // The rank of an automatic row's source within its mode (see ReplaceAutoSegmentsAsync).
     // Null, the writer of the credits pass's mixed-source form, ranks with the analyzers.
     private static int SourceRank(AnalysisMode mode, SegmentSource? source)
-        => mode is not (AnalysisMode.Recap or AnalysisMode.Preview)
+        => source == SegmentSource.SkipMe
+            ? 4
+            : mode is not (AnalysisMode.Recap or AnalysisMode.Preview)
             ? 1
             : source switch
             {
@@ -149,7 +175,7 @@ public sealed partial class IntroSkipperDatabase
     private async Task<int> ReplaceAutoSegmentsCoreAsync(
         Guid itemId,
         AnalysisMode mode,
-        IReadOnlyList<AttributedSegment> segments,
+        IReadOnlyList<(long Start, long End, SegmentSource Source)> segments,
         SegmentSource? writer,
         string configHash,
         CancellationToken cancellationToken)
@@ -164,7 +190,7 @@ public sealed partial class IntroSkipperDatabase
         {
             // One read for the mode's rows plus, for a credits write, the intros the
             // admission policy compares against.
-            var loadIntros = mode == AnalysisMode.Credits;
+            var loadIntros = mode == AnalysisMode.Credits && writer != SegmentSource.SkipMe;
             var itemRows = await db.Segments
                 .Where(s => s.ItemId == itemId && (s.Type == mode || (loadIntros && s.Type == AnalysisMode.Introduction)))
                 .ToListAsync(cancellationToken)
@@ -186,9 +212,9 @@ public sealed partial class IntroSkipperDatabase
 
             var accepted = new List<DbSegment>();
             var rejected = 0;
-            foreach (var (segment, source) in segments.OrderBy(s => s.Segment.Start))
+            foreach (var (startTicks, endTicks, source) in segments.OrderBy(s => s.Start))
             {
-                if (!TickConversions.TryFromSecondsRange(segment.Start, segment.End, out var startTicks, out var endTicks))
+                if (startTicks < 0 || endTicks <= startTicks)
                 {
                     rejected++;
                     continue;

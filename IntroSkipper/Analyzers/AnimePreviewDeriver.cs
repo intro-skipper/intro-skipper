@@ -89,6 +89,11 @@ internal static class AnimePreviewDeriver
                 break;
             }
 
+            if (episode.SkipMe?.HasSegments(AnalysisMode.Preview) == true)
+            {
+                continue;
+            }
+
             // Any other preview wins, and the episode stays unsettled: its Preview pass may
             // delete a stale chapter or subtitle row, and only an unsettled episode gets that
             // pass's analyzers and derive afterwards.

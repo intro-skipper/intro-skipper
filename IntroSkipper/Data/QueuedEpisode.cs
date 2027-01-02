@@ -165,6 +165,10 @@ public sealed class QueuedEpisode
     /// </summary>
     public string AnalysisConfigHash { get; set; } = string.Empty;
 
+    internal SkipMeSnapshot? SkipMe { get; set; }
+
+    internal bool ChaptersUnavailable { get; set; }
+
     /// <summary>
     /// Gets or sets the file version Jellyfin currently holds for the item: the ticks of
     /// the media file's last write time as of its last refresh. Null when Jellyfin holds

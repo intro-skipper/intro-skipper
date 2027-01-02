@@ -10,7 +10,8 @@ namespace IntroSkipper.Db;
 /// Admission rules for automatic segment writes: automation may not contradict recorded
 /// human intent. A tombstone means "the user deleted this range"; an active user row of
 /// the same mode means "the user said this"; the credits-versus-introduction rule is an
-/// automation-quality heuristic riding the same gate. Two doors apply it:
+/// automation-quality heuristic for local detection, bypassed by authoritative SkipMe input.
+/// Two doors apply it:
 /// <c>ReplaceAutoSegmentsAsync</c>, the sole analysis write path, and the legacy
 /// importer's automatic rows.
 /// </summary>
